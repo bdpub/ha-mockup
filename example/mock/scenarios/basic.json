@@ -1,0 +1,22 @@
+{
+  "about": "Three readings and a short history, at 17:20.",
+  "title": "Office",
+  "now": "2026-12-02T17:20",
+  "config": {
+    "title": "Office",
+    "history": "sensor.office_co2",
+    "entities": [
+      { "entity": "sensor.office_temperature", "name": "Temperature", "icon": "mdi:thermometer" },
+      { "entity": "sensor.office_humidity", "name": "Humidity", "icon": "mdi:water-percent" },
+      { "entity": "fan.office", "name": "Purifier", "icon": "mdi:fan" }
+    ]
+  },
+  "states": {
+    "sensor.office_temperature": { "state": 70.6, "unit": "°F" },
+    "sensor.office_humidity": { "state": 47, "unit": "%" },
+    "fan.office": "on"
+  },
+  "history": {
+    "sensor.office_co2": [ { "state": 640, "at": "@16:00" }, { "state": 910, "at": "@16:45" }, { "state": 720, "at": "@17:10" } ]
+  }
+}

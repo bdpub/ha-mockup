@@ -1,0 +1,141 @@
+// The container end to end: launcher refusals, up, two MCP clients at once (images come back, no socket open during
+// renders), isolation between projects and clients, no egress, read-only root, no network, stdout is JSON-RPC only,
+// a killed client is reaped, nothing written to the host, idle stop → nothing left. Needs Docker; run: scripts/test.sh
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { buildImage, containerName, docker, status, up } from "../src/docker";
+import { MockupError } from "../src/chrome";
+
+const ROOT = join(import.meta.dir, "..");
+const P = join(ROOT, "test/projects");
+process.env.HA_MOCKUP_ALLOWED_ROOTS = ROOT;
+const NAME = containerName();
+let failed = 0;
+const ok = (cond: unknown, what: string) => { console.log(`${cond ? "ok  " : "FAIL"} ${what}`); if (!cond) failed++; };
+const refused = (f: () => unknown, re: RegExp) => { try { f(); return false; } catch (e) { return e instanceof MockupError && re.test(e.message); } };
+const snapshot = (dir: string) => readdirSync(dir, { recursive: true }).map(String).sort().map((f) => `${f} ${statSync(join(dir, f)).mtimeMs}`).join("\n");
+const sh = (cmd: string[]) => spawnSync(cmd[0], cmd.slice(1), { encoding: "utf8" });
+const exec = (...cmd: string[]) => docker(["exec", NAME, ...cmd]);
+const IDLE = 45;
+
+const t0 = performance.now();
+buildImage();
+console.log(`     image ready in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+
+// launcher refusals (required test 3)
+ok(refused(() => up([{ name: "home", path: homedir() }], { idleS: IDLE, maxS: 600 }), /outside the allowed|refusing/), "up refuses $HOME");
+ok(refused(() => up([{ name: "x", path: join(P, "alpha,evil") }], { idleS: IDLE, maxS: 600 }), /, : =/), "up refuses a path with a comma");
+ok(refused(() => up([{ name: "x", path: "/etc" }], { idleS: IDLE, maxS: 600 }), /outside the allowed/), "up refuses a path outside the allowlist");
+ok(refused(() => up([{ name: "Bad/Name", path: join(P, "alpha") }], { idleS: IDLE, maxS: 600 }), /must match/), "up refuses a bad project name");
+
+const before = snapshot(P);
+const t1 = performance.now();
+up([{ name: "alpha", path: join(P, "alpha"), fixtures: join(P, "alpha-private") }, { name: "bravo", path: join(P, "bravo") }], { idleS: IDLE, maxS: 600 });
+console.log(`     up in ${((performance.now() - t1) / 1000).toFixed(1)} s`);
+const st = status();
+ok(st.running && st.network === "none" && st.publishedPorts === 0, "status: running, network none, no published port");
+const insp = JSON.parse(docker(["inspect", NAME]).out)[0];
+ok(insp.HostConfig.ReadonlyRootfs && insp.HostConfig.CapDrop?.includes("ALL") && insp.HostConfig.SecurityOpt?.some((s: string) => s.startsWith("no-new-privileges")) && insp.Config.User === "10001:10001" && insp.HostConfig.PidsLimit > 0 && insp.HostConfig.Memory > 0 && insp.HostConfig.NanoCpus > 0, "read-only root, all capabilities dropped, no-new-privileges, non-root, pid/memory/cpu limits");
+ok(insp.Mounts.every((m: any) => m.RW === false) && !insp.Mounts.some((m: any) => /docker\.sock/.test(m.Source)), "every mount read-only; no Docker socket");
+ok(!exec("sh", "-c", "touch /app/x").ok && !exec("sh", "-c", `touch ${join(P, "alpha/dist/x")}`).ok, "writing to the image or a project fails");
+ok(!exec("bun", "-e", "await fetch('https://example.com', { signal: AbortSignal.timeout(3000) })").ok, "no network from inside the container");
+
+// two MCP clients at once; watch for sockets the whole time (required test 1)
+let socketSeen = "";
+let watching = true;
+const watcher = (async () => { while (watching) { const r = exec("lsof", "-nP", "-i"); if (r.out.trim()) socketSeen = r.out; await Bun.sleep(150); } })();
+const client = async () => {
+  const c = new Client({ name: "test", version: "0" });
+  await c.connect(new StdioClientTransport({ command: "docker", args: ["exec", "-i", NAME, "ha-mockup-mcp"], stderr: "ignore" }));
+  return c;
+};
+const [A, B] = await Promise.all([client(), client()]);
+const list: any = await A.callTool({ name: "list_scenarios", arguments: { project: "alpha" } });
+ok(/"room"/.test(list.content[0].text) && !list.isError, "list_scenarios lists alpha's scenarios");
+const tc = performance.now();
+const [ra, rb]: any[] = await Promise.all([
+  A.callTool({ name: "render_mockup", arguments: { project: "alpha", scenario: "room" } }),
+  B.callTool({ name: "render_mockup", arguments: { project: "bravo", scenario: "room", variants: ["today"], cells: true } }),
+]);
+console.log(`     two concurrent first renders (cold Chromium each): ${((performance.now() - tc) / 1000).toFixed(1)} s`);
+ok(!ra.isError && ra.content.some((x: any) => x.type === "image" && x.mimeType === "image/png" && x.data.length > 1000), "client A gets a PNG image");
+ok(!rb.isError && rb.content.filter((x: any) => x.type === "image").length === 3, "client B gets the sheet and 2 cells");
+ok(/verified: no network socket/.test(ra.content[0].text), "the render's own check says no socket");
+const tw = performance.now();
+const warm: any = await A.callTool({ name: "render_mockup", arguments: { project: "alpha", scenario: "room" } });
+console.log(`     warm render: ${((performance.now() - tw) / 1000).toFixed(1)} s`);
+ok(!warm.isError, "a second render in the same session works (warm Chromium)");
+
+// one client's teardown leaves the other's render running (required test 4)
+const slow = B.callTool({ name: "render_mockup", arguments: { project: "bravo", scenario: "room", variants: ["today"] } });
+await Bun.sleep(300);
+const td: any = await A.callTool({ name: "teardown", arguments: {} });
+ok(/verified/.test(td.content[0].text), "client A's teardown verifies");
+ok(!((await slow) as any).isError, "client B's render, running meanwhile, completes");
+
+// isolation between projects, no egress, fixtures (required tests 2 and 4; data via render-json --texts)
+const texts = (project: string, variant: string) => {
+  const r = exec("ha-mockup", "render-json", "room", "--project", project, "--variants", variant, "--themes", "light", "--texts");
+  return JSON.parse(r.out.split("\n").pop()!);
+};
+const [ja, jb] = [texts("alpha", "today"), texts("bravo", "today")];
+ok(/ALPHA-PRIVATE/.test(ja.texts[0]) && !/BRAVO/.test(ja.texts[0]) && /BRAVO-ROOM/.test(jb.texts[0]) && !/ALPHA/.test(jb.texts[0]), "each project's render holds only its own data (alpha's private fixture applies to alpha only)");
+const probe = texts("alpha", "probe");
+ok(/done=1/.test(probe.texts[0]) && !/=OPEN|=timeout/.test(probe.texts[0]), "fetch, img, WebSocket, WebRTC and file:// all fail in the container");
+ok(probe.blockedOrigins.filter((o: string) => o === "https://example.com").length >= 3 && probe.blockedOrigins.filter((o: string) => o === "http://192.168.1.1").length >= 3, "fetch, img and sendBeacon to example.com and a LAN IP were failed by interception");
+const evil = texts("alpha", "evil");
+ok(evil.notes.some((n: string) => /ignored evil\.js/.test(n)) && !/FIXTURE-SCRIPT-RAN/.test(evil.texts[0]), "a .js file in fixtures is ignored, with a note");
+
+// stdout is JSON-RPC only, even for bad input; the server survives it (required test 5)
+const raw = spawnSync("docker", ["exec", "-i", NAME, "ha-mockup-mcp"], { encoding: "utf8", timeout: 60000, input: [
+  { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "raw", version: "0" } } },
+  { jsonrpc: "2.0", method: "notifications/initialized" },
+  "this is not json",
+  { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "render_mockup", arguments: { scenario: "../../../etc/passwd", project: "alpha" } } },
+  { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "render_mockup", arguments: { project: "nope", scenario: "room" } } },
+  { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "no_such_tool", arguments: {} } },
+  { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "render_mockup", arguments: { project: "alpha", scenario: "room", variants: ["escape"] } } },
+  { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "list_scenarios", arguments: { project: "bravo" } } },
+].map((m) => (typeof m === "string" ? m : JSON.stringify(m))).join("\n") + "\n" });
+const lines = raw.stdout.split("\n").filter(Boolean);
+const parsed = lines.map((l) => { try { return JSON.parse(l); } catch { return undefined; } });
+ok(lines.length > 0 && parsed.every((m) => m && m.jsonrpc === "2.0"), `stdout holds only JSON-RPC (${lines.length} lines)`);
+const byId = (id: number) => parsed.find((m) => m?.id === id);
+ok([2, 3, 5].every((id) => byId(id)?.result?.isError === true) && (byId(4)?.error || byId(4)?.result?.isError), "bad names, an unknown project, a symlink escape and an unknown tool are errors");
+ok(/BRAVO|room/.test(JSON.stringify(byId(6)?.result ?? "")), "the server still answers after them");
+
+// a client killed outright: its MCP process and Chromium are reaped (stdin closes, or the watchdog)
+const victim = spawn("docker", ["exec", "-i", NAME, "ha-mockup-mcp"], { stdio: ["pipe", "pipe", "ignore"] });
+victim.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "v", version: "0" } } }) + "\n");
+await Bun.sleep(1500);
+const withVictim = countMcp();
+victim.kill("SIGKILL");
+for (let i = 0; i < 60 && countMcp() > 2; i++) await Bun.sleep(500);
+function countMcp() { return exec("ps", "-eo", "args").out.split("\n").filter((l) => l.includes("/app/bin/ha-mockup.ts mcp")).length; }
+ok(withVictim === 3 && countMcp() <= 2, `a SIGKILLed client's server process is gone (${withVictim} → ${countMcp()}: the two live clients stay)`);
+
+await A.close();
+await B.close();
+await Bun.sleep(1000);
+ok(countMcp() === 0, "closing stdin ends each MCP process");
+ok(!/chrom/i.test(exec("ps", "-eo", "args").out), "no Chromium left after the clients closed");
+const tmpFiles = exec("find", "/tmp", "-mindepth", "1", "-not", "-path", "/tmp/home*").out.split("\n").filter(Boolean);
+ok(!tmpFiles.some((f) => /chrome-|Crashpad|run\.js|\.png$/.test(f)), `no Chrome profile, crash dump or render file left in the container's tmpfs (${tmpFiles.join(", ")})`);
+watching = false;
+await watcher;
+ok(!socketSeen, `no socket open inside the container at any point${socketSeen ? ": " + socketSeen.slice(0, 200) : ""}`);
+ok(snapshot(P) === before, "nothing written to the host projects");
+
+// idle stop: the watchdog ends the container (--rm removes it)
+console.log(`     waiting for the idle stop (${IDLE} s)…`);
+let gone = false;
+for (let i = 0; i < (IDLE + 60) * 2 && !gone; i++) { await Bun.sleep(500); gone = !docker(["ps", "-a", "--filter", "label=ha-mockup", "-q"]).out; }
+ok(gone, "after the idle time the container is gone");
+ok(!sh(["ps", "-axo", "command"]).stdout.split("\n").some((l) => /docker exec .*ha-mockup|chrom.*mockup\.invalid/.test(l)), "no host process of ha-mockup left");
+ok(!/chrom|bun/i.test(sh(["sh", "-c", "lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null"]).stdout), "no host listener from Chrome or Bun");
+console.log(failed ? `docker: ${failed} FAILED` : "docker: all passed");
+process.exit(failed ? 1 : 0);

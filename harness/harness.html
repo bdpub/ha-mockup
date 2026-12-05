@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ha-mockup cell</title>
+<!-- One cell of a mockup sheet: the card's real bundle with a fake hass, Home Assistant's default theme, a phone-wide
+     body. Query: ?v=<variant index>&theme=light|dark. Served from memory by src/chrome.ts. -->
+<style>
+  /* Home Assistant's default theme (light / dark) */
+  :root { --primary-text-color: #212121; --secondary-text-color: #727272; --text-primary-color: #fff; --disabled-text-color: #bdbdbd;
+          --primary-color: #03a9f4; --accent-color: #ff9800; --divider-color: #e0e0e0;
+          --primary-background-color: #fafafa; --secondary-background-color: #e5e5e5;
+          --card-background-color: #fff; --ha-card-border-radius: 12px;
+          --warning-color: #ffa600; --error-color: #db4437; --success-color: #43a047; --info-color: #039be5;
+          --state-icon-color: #44739e; --rgb-primary-text-color: 33,33,33; --rgb-primary-color: 3,169,244;
+          --app-header-background-color: #fff; --app-header-text-color: #212121; --bg: #f2f4f6; color-scheme: light; }
+  body.dark { --primary-text-color: #e1e1e1; --secondary-text-color: #9b9b9b; --disabled-text-color: #6f6f6f;
+              --divider-color: rgba(225,225,225,.14); --primary-background-color: #111111; --secondary-background-color: #282828;
+              --card-background-color: #1c1c1c; --rgb-primary-text-color: 225,225,225;
+              --app-header-background-color: #1c1c1c; --app-header-text-color: #e1e1e1; --bg: #111; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body { overflow: hidden; background: var(--bg); color: var(--primary-text-color);
+         font-family: -apple-system, BlinkMacSystemFont, system-ui, Roboto, sans-serif; }
+  .bar { height: 56px; background: var(--app-header-background-color); color: var(--app-header-text-color);
+         border-bottom: 1px solid var(--divider-color); display: flex; align-items: center; padding: 0 16px; font-size: 20px; }
+  .bar:empty { display: none; }
+  .wrap { padding: 8px 12px; }
+  .err { margin: 12px; padding: 12px; border: 2px solid var(--error-color); white-space: pre-wrap; font: 14px/20px ui-monospace, monospace; }
+</style>
+<script src="./harness.js"></script>
+<script>MOCK_HARNESS.load();</script>
+</head>
+<body>
+<div class="bar" id="title"></div>
+<div class="wrap" id="wrap"></div>
+<script>MOCK_HARNESS.start();</script>
+</body>
+</html>

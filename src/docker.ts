@@ -1,0 +1,138 @@
+// The host side of the container: build the image, start one long-lived, locked-down container per user (`up`), stop
+// it (`down`), show it (`status`). Every docker call is an argv array (no shell); mounts are read-only bind mounts of
+// only what a render needs, at the same absolute paths, so project paths read the same inside and out.
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { MockupError } from "./chrome";
+import { type Config, CONFIG_NAME, allowedRoots, loadConfig, realUnder, within } from "./config";
+
+const HERE = resolve(dirname(import.meta.path), "..");
+export const VERSION = (await Bun.file(join(HERE, "package.json")).json()).version as string;
+export const IMAGE = `ha-mockup:${VERSION}`;
+export const containerName = () => `ha-mockup-${userInfo().username.toLowerCase().replace(/[^a-z0-9_.-]/g, "-")}`;
+const LABEL = "ha-mockup";
+
+export function docker(args: string[], opts: { input?: string; inherit?: boolean } = {}) {
+  const r = spawnSync("docker", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, input: opts.input, stdio: opts.inherit ? "inherit" : "pipe", env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: homedir(), DOCKER_CONFIG: process.env.DOCKER_CONFIG ?? join(homedir(), ".docker") } });
+  if (r.error) throw new MockupError((r.error as NodeJS.ErrnoException).code === "ENOENT" ? "docker is not available" : `docker failed: ${(r.error as NodeJS.ErrnoException).code}`);
+  return { ok: r.status === 0, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() };
+}
+
+/** Build the image (cached layers make a rebuild quick); returns its ID (sha256:…), which `up` runs by. */
+export function buildImage(quiet = true): string {
+  const r = docker(["build", ...(quiet ? ["-q"] : []), "-t", IMAGE, "-f", join(HERE, "docker", "Dockerfile"), HERE], { inherit: !quiet });
+  if (!r.ok && quiet) throw new MockupError(`image build failed:\n${r.err.split("\n").slice(-20).join("\n")}`);
+  return imageId()!;
+}
+export function imageId(): string | undefined {
+  const r = docker(["image", "inspect", "--format", "{{.Id}}", IMAGE]);
+  return r.ok ? r.out : undefined;
+}
+
+/** A host path the container may see: real, under the launcher's allowlist, not $HOME or /, and no , : = or newline. */
+export function checkHostPath(p: string, what: string): string {
+  if (/[,:=\n\r]/.test(p)) throw new MockupError(`${what}: paths with , : = or a newline are refused`);
+  const r = realUnder(resolve(p), allowedRoots(), what);
+  if (r === "/" || r === realpathSync(homedir())) throw new MockupError(`${what}: refusing ${r}`);
+  if (/[,:=\n\r]/.test(r)) throw new MockupError(`${what}: paths with , : = or a newline are refused`);
+  return r;
+}
+
+export interface UpProject { name: string; path: string; fixtures?: string; out?: string }
+interface Mount { src: string; readonly: boolean }
+
+/** What one project needs inside: its config file, the bundle's folder, scenarios, variants, hooks, icons; fixtures and output if given. */
+function mountsFor(p: UpProject): { mounts: Mount[]; entry: { name: string; config: string; fixtures?: string; out?: string } } {
+  const root = checkHostPath(p.path, `project ${p.name}`);
+  const c: Config = loadConfig(statSync(root).isDirectory() ? join(root, CONFIG_NAME) : root);
+  if (!existsSync(c.bundle)) throw new MockupError(`project ${p.name}: no bundle at ${c.bundle} (build the card first)`);
+  const ro = (src: string) => ({ src: checkHostPath(src, `project ${p.name}`), readonly: true });
+  const mounts: Mount[] = [ro(c.file), ro(dirname(c.bundle)), ro(c.scenarios)];
+  if (existsSync(c.variants)) mounts.push(ro(c.variants));
+  for (const h of c.hooks) mounts.push(ro(h));
+  if (c.icons && existsSync(c.icons)) mounts.push(ro(c.icons));
+  for (const m of mounts) if (!within(m.src, c.root)) throw new MockupError(`project ${p.name}: ${m.src} is outside the project`);
+  if (mounts.some((m) => m.src === c.root)) throw new MockupError(`project ${p.name}: refusing to mount the whole project; keep the bundle and mock files in sub-folders`);
+  let fixtures: string | undefined, out: string | undefined;
+  const fx = p.fixtures ?? c.fixtures;
+  if (fx) { fixtures = checkHostPath(fx, `fixtures of ${p.name}`); mounts.push({ src: fixtures, readonly: true }); }
+  if (p.out) {
+    mkdirSync(resolve(p.out), { recursive: true, mode: 0o755 });
+    out = checkHostPath(p.out, `output folder of ${p.name}`);
+    mounts.push({ src: out, readonly: false });
+  }
+  return { mounts, entry: { name: p.name, config: c.file, fixtures, out } };
+}
+
+export function running(): { running: boolean; started?: string; id?: string } {
+  const r = docker(["inspect", "--format", "{{.State.Running}} {{.State.StartedAt}} {{.Id}}", containerName()]);
+  if (!r.ok) return { running: false };
+  const [run, started, id] = r.out.split(" ");
+  return { running: run === "true", started, id };
+}
+
+/** Remove any container of ours (by label), running or not: leftovers of a crash, or the previous `up`. */
+export function removeLeftovers(): string[] {
+  const r = docker(["ps", "-a", "--filter", `label=${LABEL}`, "--format", "{{.ID}} {{.Names}}"]);
+  const found = r.out.split("\n").filter(Boolean);
+  for (const l of found) docker(["rm", "-f", l.split(" ")[0]]);
+  return found.map((l) => l.split(" ")[1]);
+}
+
+export function up(projects: UpProject[], opts: { idleS: number; maxS: number }): { name: string; image: string; mounts: Mount[] } {
+  if (!projects.length) throw new MockupError("up needs at least one --project PATH");
+  const names = new Set<string>();
+  const all: Mount[] = [];
+  const entries = projects.map((p) => {
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(p.name)) throw new MockupError(`project name "${p.name}" must match [a-z0-9][a-z0-9_-]*`);
+    if (names.has(p.name)) throw new MockupError(`two projects named ${p.name}`);
+    names.add(p.name);
+    const m = mountsFor(p);
+    all.push(...m.mounts);
+    return m.entry;
+  });
+  const mounts = [...new Map(all.map((m) => [m.src, m])).values()];
+  const image = imageId() ?? buildImage();
+  removeLeftovers();
+  const name = containerName();
+  const args = [
+    "run", "-d", "--rm", "--name", name, "--init",
+    "--label", LABEL, "--label", `${LABEL}.started=${new Date().toISOString()}`, "--label", `${LABEL}.projects=${[...names].join(" ")}`,
+    "--network", "none", "--read-only",
+    "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=768m,mode=1777", "--shm-size", "256m",
+    "--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    "--pids-limit", "512", "--memory", "3g", "--cpus", "2",
+    "-e", `HA_MOCKUP_PROJECTS=${JSON.stringify(entries)}`,
+    "-e", `HA_MOCKUP_ALLOWED_ROOTS=${mounts.map((m) => m.src).join(":")}`,
+    "-e", `HA_MOCKUP_IDLE_S=${opts.idleS}`, "-e", `HA_MOCKUP_MAX_S=${opts.maxS}`,
+    ...mounts.flatMap((m) => ["--mount", `type=bind,src=${m.src},dst=${m.src}${m.readonly ? ",readonly" : ""}`]),
+    image,
+  ];
+  const r = docker(args);
+  if (!r.ok) throw new MockupError(`docker run failed: ${r.err.split("\n").slice(-3).join(" ")}`);
+  return { name, image, mounts };
+}
+
+export function down(): string[] {
+  return removeLeftovers();
+}
+
+export interface Status { running: boolean; name: string; started?: string; lastUse?: string; sessions?: number; chromes?: number; network?: string; publishedPorts: number; projects?: string }
+export function status(): Status {
+  const name = containerName();
+  const r = docker(["inspect", "--format", "{{json .}}", name]);
+  if (!r.ok) return { running: false, name, publishedPorts: 0 };
+  const j = JSON.parse(r.out);
+  const ports = Object.values(j.NetworkSettings?.Ports ?? {}).filter(Boolean).length + Object.keys(j.HostConfig?.PortBindings ?? {}).length;
+  const s: Status = { running: !!j.State?.Running, name, started: j.State?.StartedAt, network: j.HostConfig?.NetworkMode, publishedPorts: ports, projects: j.Config?.Labels?.[`${LABEL}.projects`] };
+  if (s.running) {
+    const e = docker(["exec", name, "ha-mockup", "inside-status"]);
+    try { Object.assign(s, JSON.parse(e.out)); } catch { /* older image */ }
+  }
+  return s;
+}
+
+export const execArgs = (cmd: string[]) => ["exec", "-i", containerName(), ...cmd];
+export { basename };
