@@ -12,7 +12,7 @@ memory; nothing is written to disk but Chromium's own throwaway profile on a tmp
 ## Quick start
 
 ```sh
-bun add -d github:bdpub/ha-mockup#v0.1.2      # in your card's repo (or use a checkout: bun /path/to/ha-mockup/bin/ha-mockup.ts)
+bun add -d github:bdpub/ha-mockup#v0.1.3-beta.1      # in your card's repo (or use a checkout: bun /path/to/ha-mockup/bin/ha-mockup.ts)
 # write mock/mockup.config.json, mock/scenarios/<name>.json, mock/variants/<name>.css (below)
 bunx ha-mockup up --project .                 # start the container with this project mounted read-only
 bunx ha-mockup render home --variants today,compact      # → mock/out/home-today-compact.png
@@ -128,7 +128,10 @@ project's files; treat it as data.
   loads. `up` prints every mount before it starts anything.
 - **Where it reads:** only inside `HA_MOCKUP_ALLOWED_ROOTS` or `HA_DEV_ROOT` when set, otherwise only inside the git
   repo that holds the current folder (never its parent). Refused anywhere: `/`, the home folder and anything above it,
-  any path with a hidden (dot) folder (`.config`, `.ssh`, `.git`), and paths with `,` `:` `=` `"` or a newline. No
+  any path with a hidden (dot) folder (`.config`, `.ssh`, `.git`), and paths with `,` `:` `=` `"` or a newline.
+  One exception: Claude Code's worktrees, `<repo>/.claude/worktrees/<name>`, when `<repo>` is a git repo with no hidden
+  part, `<name>` is a plain name, nothing along the way is a symlink, and `git worktree list` names it; below it the
+  normal rules apply again (any other `.claude/…` path stays refused). No
   Docker socket inside; no host environment passed.
 - **Chromium:** every request is answered from memory on one origin (`https://mockup.invalid`) or failed, through
   `Fetch` interception on every target (auto-attach covers iframes, popups and workers); a dead proxy, a resolver

@@ -34,7 +34,9 @@ ok(refused(() => up([{ name: "Bad/Name", path: join(P, "alpha") }], { idleS: IDL
 
 const before = snapshot(P);
 const t1 = performance.now();
-up([{ name: "alpha", path: join(P, "alpha"), fixtures: join(P, "alpha-private") }, { name: "bravo", path: join(P, "bravo") }], { idleS: IDLE, maxS: 600 });
+const { makeWorktrees, cleanWorktrees } = await import("./wt");
+const wt = makeWorktrees();
+up([{ name: "alpha", path: join(P, "alpha"), fixtures: join(P, "alpha-private") }, { name: "bravo", path: join(P, "bravo") }, { name: "wt", path: wt.x }], { idleS: IDLE, maxS: 600 });
 console.log(`     up in ${((performance.now() - t1) / 1000).toFixed(1)} s`);
 const st = status();
 ok(st.running && st.network === "none" && st.publishedPorts === 0, "status: running, network none, no published port");
@@ -92,6 +94,8 @@ ok(/ALPHA-PRIVATE/.test(ja.texts[0]) && !/BRAVO/.test(ja.texts[0]) && /BRAVO-ROO
 const probe = texts("alpha", "probe");
 ok(/done=1/.test(probe.texts[0]) && !/=OPEN|=timeout/.test(probe.texts[0]), "fetch, img, WebSocket, WebRTC and file:// all fail in the container");
 ok(probe.blockedOrigins.filter((o: string) => o === "https://example.com").length >= 3 && probe.blockedOrigins.filter((o: string) => o === "http://192.168.1.1").length >= 3, "fetch, img and sendBeacon to example.com and a LAN IP were failed by interception");
+const fromWorktree = texts("wt", "today");
+ok(/ALPHA-ROOM/.test(fromWorktree.texts?.[0] ?? ""), "a project in a registered .claude/worktrees/<name> renders in the container");
 const evil = texts("alpha", "evil");
 ok(evil.notes.some((n: string) => /ignored evil\.js/.test(n)) && !/FIXTURE-SCRIPT-RAN/.test(evil.texts[0]), "a .js file in fixtures is ignored, with a note");
 
@@ -157,5 +161,6 @@ for (let i = 0; i < (IDLE + 60) * 2 && !gone; i++) { await Bun.sleep(500); gone 
 ok(gone, "after the idle time the container is gone");
 ok(!sh(["ps", "-axo", "command"]).stdout.split("\n").some((l) => /docker exec .*ha-mockup|chrom.*mockup\.invalid/.test(l)), "no host process of ha-mockup left");
 ok(!/chrom|bun/i.test(sh(["sh", "-c", "lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null"]).stdout), "no host listener from Chrome or Bun");
+cleanWorktrees();
 console.log(failed ? `docker: ${failed} FAILED` : "docker: all passed");
 process.exit(failed ? 1 : 0);

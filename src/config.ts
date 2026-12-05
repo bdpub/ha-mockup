@@ -1,5 +1,6 @@
 // The consumer's mockup.config.json, and where ha-mockup may read and write: every path is realpath'd (symlinks
 // resolved) and must sit under an allowed root; names are plain file names, never paths.
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -12,8 +13,29 @@ export const within = (p: string, root: string) => p === root || p.startsWith(ro
 
 /** A path with a folder or file whose name starts with a dot (.config, .ssh, .git, .storage): never read or mounted. */
 const DOT = /(^|[/\\])\.[^/\\]/;
+
+/**
+ * The one dot-folder exception: a Claude Code background-job worktree, <repo>/.claude/worktrees/<name>, where <repo>
+ * has no hidden part, <name> is a plain name, the path is not a symlink, and git lists it as a worktree of <repo>.
+ * Returns that worktree's path; what lies below it follows the normal rules. Inside the container (no git, no repo)
+ * the host launcher has already checked it, and only what it mounted exists.
+ */
+const WORKTREE = /^(\/.*?)\/\.claude\/worktrees\/([a-z0-9][a-z0-9_-]{0,63})(?=\/|$)/;
+function vettedWorktree(p: string): string | undefined {
+  const m = WORKTREE.exec(p);
+  if (!m || DOT.test(m[1])) return undefined;
+  const wt = `${m[1]}/.claude/worktrees/${m[2]}`;
+  if (process.env.HA_MOCKUP_IN_CONTAINER === "1") return wt;
+  const realWt = real(wt), repo = real(m[1]);
+  if (!realWt || !repo || realWt !== wt || repo !== m[1] || !existsSync(join(repo, ".git"))) return undefined; // no symlinks along the way
+  const r = spawnSync("git", ["-C", repo, "worktree", "list", "--porcelain"], { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } });
+  if (r.status !== 0) return undefined;
+  return r.stdout.split("\n").some((l) => l === `worktree ${realWt}`) ? wt : undefined;
+}
+
 export function noHidden(p: string, what: string): string {
-  if (DOT.test(p)) throw new MockupError(`${what}: refusing a hidden (dot) folder or file in ${p}`);
+  const wt = vettedWorktree(p);
+  if (DOT.test(wt ? p.slice(wt.length) : p)) throw new MockupError(`${what}: refusing a hidden (dot) folder or file in ${p}`);
   return p;
 }
 const homeDir = () => real(homedir()) ?? homedir();

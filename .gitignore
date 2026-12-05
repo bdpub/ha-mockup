@@ -1,3 +1,4 @@
 node_modules/
 **/mock/out/
 .DS_Store
+test/tmp-wt/

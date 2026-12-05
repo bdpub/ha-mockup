@@ -76,5 +76,24 @@ ok(/^OK /.test(out(join(P, "alpha/mock/out"))), "--out mock/out is fine");
   ok(msgs.filter((m) => m.error?.message === "message too large").length === 1 && !msgs.some((m) => m.error?.code === -32700) && msgs.find((m) => m.id === 1)?.result && !msgs.some((m) => m.id === 9), "a line over 1 MB is refused once, its rest skipped, the next message answered");
   ok(/unknown argument/.test(msgs.find((m) => m.id === 2)?.result?.content?.[0]?.text ?? "") && /unknown argument/.test(msgs.find((m) => m.id === 3)?.result?.content?.[0]?.text ?? ""), "constructor and __proto__ are unknown arguments");
 }
+// the one dot-folder exception: Claude Code's worktrees at <repo>/.claude/worktrees/<name>, when git lists them
+{
+  const { makeWorktrees, cleanWorktrees, REPO } = await import("./wt");
+  const w = makeWorktrees();
+  try {
+    const J = JSON.stringify;
+    ok(/^OK /.test(run(`return cfg.loadConfig(${J(w.x)})`, ROOT)), "a registered worktree at .claude/worktrees/x is accepted");
+    ok(run(`return dk.planUp([{ name: "wt", path: ${J(w.x)} }], { idleS: 60, maxS: 60 }).mounts.map((m) => m.src)`, ROOT) === `OK ${J([join(w.x, "mock"), join(w.x, "dist")])}`, "…and its mock/ and dist/ are mounted");
+    ok(run("return cfg.allowedRoots()", join(w.x, "mock")) === `OK ${J([w.x])}`, "run from inside the worktree, the worktree is the allowed root");
+    ok(/^ERR .*hidden/.test(run(`return cfg.loadConfig(${J(w.y)})`, ROOT)), "a plain folder at .claude/worktrees/y (not a registered worktree) is refused");
+    ok(/^ERR .*hidden/.test(run(`return cfg.loadConfig(${J(w.z)})`, ROOT)), ".claude/projects/z is refused");
+    ok(/^ERR .*hidden/.test(run(`return dk.checkHostPath(${J(join(w.x, ".config"))}, "x")`, ROOT)), ".claude/worktrees/x/.config is refused");
+    ok(/^ERR .*(hidden|outside)/.test(run(`return cfg.loadConfig(${J(w.s)})`, ROOT)), "a symlinked worktree path leading outside the root is refused");
+    ok(/^ERR .*hidden/.test(run(`return dk.checkHostPath(${J(join(REPO, ".git/hooks"))}, "x")`, ROOT)), ".git/… is refused");
+    ok(/^ERR .*hidden/.test(run(`return dk.checkHostPath(${J(join(REPO, ".claude/settings.json"))}, "x")`, ROOT)), ".claude/settings.json is refused");
+  } finally {
+    cleanWorktrees();
+  }
+}
 console.log(failed ? `paths: ${failed} FAILED` : "paths: all passed");
 process.exit(failed ? 1 : 0);
