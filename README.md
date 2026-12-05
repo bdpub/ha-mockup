@@ -12,7 +12,7 @@ memory; nothing is written to disk but Chromium's own throwaway profile on a tmp
 ## Quick start
 
 ```sh
-bun add -d github:bdpub/ha-mockup#v0.1.1      # in your card's repo (or use a checkout: bun /path/to/ha-mockup/bin/ha-mockup.ts)
+bun add -d github:bdpub/ha-mockup#v0.1.2      # in your card's repo (or use a checkout: bun /path/to/ha-mockup/bin/ha-mockup.ts)
 # write mock/mockup.config.json, mock/scenarios/<name>.json, mock/variants/<name>.css (below)
 bunx ha-mockup up --project .                 # start the container with this project mounted read-only
 bunx ha-mockup render home --variants today,compact      # → mock/out/home-today-compact.png
@@ -50,7 +50,7 @@ top is mounted on its own, so a change that names a new folder outside `mock/` n
 | `bundle`, `element` | the built card and its custom element tag (`"module": true` loads it as an ES module) |
 | `build` | run by `render --local --build` only; the container and the MCP server never build (build on the host) |
 | `scenarios`, `variants`, `out` | folders (defaults as above) |
-| `fixtures` | a private folder outside the repo, searched first for scenarios and `variants/` (data only: `.json`, `.css`) |
+| `fixtures` | a private folder outside the repo, searched first for scenarios and `variants/` (data only: `.json`, `.css`). Used only inside an explicitly allowed root (`HA_DEV_ROOT` or `HA_MOCKUP_ALLOWED_ROOTS`), so a cloned repo can't pull in a sibling; otherwise pass `--fixtures` |
 | `hooks` | scripts loaded into each cell before the card: `MOCK_HARNESS.hooks.push((ctx) => …)` with `ctx = {scenario, states, config, hass, state, slug}`, for shorthands of your own |
 | `icons` | extra `{name: "<svg…>"}` icons; `ha-mockup fetch-icons` fills it from @mdi/svg (on request, on the host) |
 | `width`, `height` | phone width and default cell height (CSS px) |
@@ -90,7 +90,7 @@ Design options laid over the real build, without changing card code. `today` is 
 Start the container once per session (or keep it; it stops itself after 2 h without a call, 12 h at most):
 
 ```sh
-bunx ha-mockup up --project glass=../my-card     # names projects; add --fixtures DIR and --out DIR if wanted
+HA_DEV_ROOT=.. bunx ha-mockup up --project glass=../my-card --fixtures glass=../private/mock   # names projects; --out NAME=DIR too
 ```
 
 Then, in the project's `.mcp.json`:
@@ -124,9 +124,12 @@ project's files; treat it as data.
   there and is deleted after use), `--user 10001`, `--cap-drop ALL`, `no-new-privileges`, pids/memory/CPU limits,
   `--init`, run by image ID. Mounts are read-only bind mounts of only the project's `mock/` folder (config, scenarios,
   variants, hooks), the bundle's folder and anything the config names outside `mock/` on its own (never the whole
-  repo), plus the fixtures folder and, if asked, a writable output folder. `up` refuses the home folder, `/`, paths
-  outside the allowlist (`HA_MOCKUP_ALLOWED_ROOTS`; default `HA_DEV_ROOT`, else the folder holding the current repo)
-  and paths with `,` `:` `=`. No Docker socket inside; no host environment passed.
+  repo), plus the fixtures folder and, if asked, a writable output folder that may not overlap anything a render
+  loads. `up` prints every mount before it starts anything.
+- **Where it reads:** only inside `HA_MOCKUP_ALLOWED_ROOTS` or `HA_DEV_ROOT` when set, otherwise only inside the git
+  repo that holds the current folder (never its parent). Refused anywhere: `/`, the home folder and anything above it,
+  any path with a hidden (dot) folder (`.config`, `.ssh`, `.git`), and paths with `,` `:` `=` `"` or a newline. No
+  Docker socket inside; no host environment passed.
 - **Chromium:** every request is answered from memory on one origin (`https://mockup.invalid`) or failed, through
   `Fetch` interception on every target (auto-attach covers iframes, popups and workers); a dead proxy, a resolver
   that resolves nothing and WebRTC limits are a second wall. Each render gets a fresh browser context, disposed

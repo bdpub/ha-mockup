@@ -1,0 +1,3 @@
+{ "about": "Bravo's room", "title": "Bravo", "now": "2026-12-02T10:00",
+  "config": { "title": "BRAVO-ROOM", "entities": [ { "entity": "sensor.b", "name": "Bravo reading", "icon": "mdi:water-percent" } ] },
+  "states": { "sensor.b": { "state": 22, "unit": "%" } } }

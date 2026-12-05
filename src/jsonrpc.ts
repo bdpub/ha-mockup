@@ -25,6 +25,7 @@ const fail = (id: Id | null, code: number, message: string) => send({ jsonrpc: "
  */
 export function serveStdio(info: ServerInfo, tools: Tool[], call: (name: string, args: Record<string, unknown>) => Promise<ToolResult>, onClose: () => void) {
   let buf = "";
+  let skipping = false; // inside a line that was already refused as too large: drop it up to its newline
   let closed = false;
   const close = () => { if (!closed) { closed = true; onClose(); } };
 
@@ -78,9 +79,15 @@ export function serveStdio(info: ServerInfo, tools: Tool[], call: (name: string,
     while ((i = buf.indexOf("\n")) >= 0) {
       const line = buf.slice(0, i).replace(/\r$/, "");
       buf = buf.slice(i + 1);
+      if (skipping) { skipping = false; continue; } // the end of the oversized line
+      if (line.length > MAX_LINE) { fail(null, ERR.invalidRequest, "message too large"); continue; }
       if (line.trim()) void handle(line);
     }
-    if (buf.length > MAX_LINE) { buf = ""; fail(null, ERR.invalidRequest, "message too large"); }
+    if (buf.length > MAX_LINE) {
+      if (!skipping) fail(null, ERR.invalidRequest, "message too large");
+      skipping = true;
+      buf = "";
+    }
   });
   process.stdin.on("end", close);
   process.stdin.on("close", close);

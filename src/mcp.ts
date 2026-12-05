@@ -78,7 +78,7 @@ export async function serve(projects: Project[]) {
     touchActivity();
     try {
       const known = (TOOLS.find((t) => t.name === name)!.inputSchema as { properties: object }).properties;
-      const extra = Object.keys(a).filter((k) => !(k in known));
+      const extra = Object.keys(a).filter((k) => !Object.hasOwn(known, k));
       if (extra.length) throw new MockupError(`unknown argument: ${clean(extra[0], 40)}`);
       if (name === "list_scenarios") {
         if (a.project === undefined && projects.length !== 1) return { content: [text(JSON.stringify({ projects: projects.map((p) => p.name) }, null, 1))] };

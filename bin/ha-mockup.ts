@@ -3,16 +3,16 @@
 // and the container's own (watchdog, inside-status, render-json). README "Usage".
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { type Config, CONFIG_NAME, allowedRoots, configIn, loadConfig, safeName, writableUnder, tmpRoot } from "../src/config";
+import { type Config, CONFIG_NAME, allowedRoots, checkOut, configIn, loadConfig, safeName, writableUnder, tmpRoot } from "../src/config";
 import { MockupError, list, render, warmBrowser, type RenderResult } from "../src/core";
 import { STATE, sockets, stateDir, teardown, verify } from "../src/procs";
 
 const USAGE = `ha-mockup — side-by-side mockups of a Home Assistant custom card (light/dark × design variants)
 
 Container (default; one per user, locked down, no network, no port):
-  ha-mockup up --project PATH [--name NAME] [--fixtures DIR] [--out DIR] [--project PATH …]
+  ha-mockup up --project PATH [--name NAME] [--fixtures DIR] [--out DIR] [--project NAME=PATH …]
                                   start it with these projects mounted read-only (replaces a running one)
-       options: --idle SECONDS (default 7200) --max SECONDS (default 43200) --rebuild
+       options: --idle SECONDS (default 7200) --max SECONDS (default 43200) --rebuild --dry-run (print the mounts only)
   ha-mockup status                running? since when, last use, sessions; verifies no published port
   ha-mockup down                  stop and remove it
   ha-mockup mcp                   the MCP server over stdio, in the container (docker exec -i …)
@@ -35,8 +35,9 @@ render options:
   --out DIR          where the PNGs go
   --build            run the config's "build" command first (local only; the container never builds)
   --timeout S        stop the render after S seconds (default 60, at most 120)
-environment: CHROME (local browser); HA_MOCKUP_ALLOWED_ROOTS (":"-separated) — default HA_DEV_ROOT, else the folder
-holding the current repo, and the current folder`;
+paths: ha-mockup reads only inside HA_MOCKUP_ALLOWED_ROOTS (":"-separated) or HA_DEV_ROOT when set, otherwise only
+inside the git repo that holds the current folder; never /, the home folder or above, or hidden (dot) folders.
+--fixtures and --out take DIR (one project) or NAME=DIR. environment: CHROME (local browser)`;
 
 function die(msg: string, code = 2): never {
   console.error(msg);
@@ -102,7 +103,7 @@ async function renderLocal(argv: string[]) {
   try {
     const r = await render(c, { scenario: pos[0], variants, themes: csv(o.themes), cells: !!o.cells, height: o.height ? Number(o.height) : undefined, timeoutS: o.timeout ? Number(o.timeout) : undefined, fixtures: fixtures ? resolve(fixtures) : undefined, texts: !!o.texts }, browser.get);
     await browser.close();
-    const out = writableUnder((o.out as string | undefined) ?? c.out, [...allowedRoots(), tmpRoot()], "output folder");
+    const out = checkOut(writableUnder(checkOut(resolve((o.out as string | undefined) ?? c.out), c), [...allowedRoots(), tmpRoot()], "output folder"), c);
     const files = writeOut(r, out, pos[0], variants);
     const v = verify();
     printResult(r, files, v.lines);
@@ -126,7 +127,7 @@ async function renderJson(argv: string[]) {
     const r = await render(c, { scenario: pos[0], variants: csv(o.variants), themes: csv(o.themes), cells: !!o.cells, height: o.height ? Number(o.height) : undefined, timeoutS: o.timeout ? Number(o.timeout) : undefined, fixtures: p.fixtures, texts: !!o.texts }, browser.get);
     await browser.close();
     const s = sockets();
-    process.stdout.write(JSON.stringify({ ...r, sheet: r.sheet.toString("base64"), cells: r.cells.map((x) => ({ ...x, png: x.png.toString("base64") })), out: c.out, sockets: s.count }) + "\n");
+    process.stdout.write(JSON.stringify({ ...r, sheet: r.sheet.toString("base64"), cells: r.cells.map((x) => ({ ...x, png: x.png.toString("base64") })), out: c.out, loads: { scenarios: c.scenarios, variants: c.variants, bundle: c.bundle, hooks: c.hooks, icons: c.icons }, sockets: s.count }) + "\n");
   } catch (e) {
     process.stdout.write(JSON.stringify({ error: e instanceof MockupError ? e.message : String(e) }) + "\n");
     process.exitCode = 1;
@@ -147,7 +148,8 @@ async function renderDocker(argv: string[]) {
   try { j = JSON.parse(r.out.split("\n").pop()!); } catch { die(`render failed: ${r.err.slice(-500)}`, 1); }
   if (j.error) die(`ha-mockup: ${j.error}`, 1);
   const res: RenderResult = { ...j, sheet: Buffer.from(j.sheet, "base64"), cells: j.cells.map((x: any) => ({ ...x, png: Buffer.from(x.png, "base64") })) };
-  const out = writableUnder((o.out as string | undefined) ?? j.out, [...allowedRoots(), tmpRoot()], "output folder");
+  const loads = j.loads as Config;
+  const out = checkOut(writableUnder(checkOut(resolve((o.out as string | undefined) ?? j.out), loads), [...allowedRoots(), tmpRoot()], "output folder"), loads);
   const files = writeOut(res, out, pos[0], csv(o.variants) ?? ["today"]);
   printResult(res, files, [j.sockets === 0 ? "verified: no network socket open in the container" : `NOT CLEAN: ${j.sockets} network socket(s) open in the container`, `round trip ${sec(performance.now() - t0)} (docker exec + render)`]);
   if (o.texts) console.log("texts " + JSON.stringify({ texts: res.texts, blocked: res.blockedOrigins }));
@@ -244,18 +246,33 @@ async function main() {
     }
     case "up": {
       const d = await import("../src/docker");
-      const { o } = parse(rest, ["rebuild"], ["idle", "max", "name", "fixtures", "out"], ["project"]);
+      const { o } = parse(rest, ["rebuild", "dry-run"], ["idle", "max", "name"], ["project", "fixtures", "out"]);
       const paths = (o.project as string[]) ?? [];
-      if (paths.length !== 1 && (o.name || o.fixtures || o.out)) die("--name, --fixtures and --out apply to a single --project; for several, use NAME=PATH forms: --project glass=PATH");
+      // --fixtures and --out: DIR for a single project, or NAME=DIR for one of several
+      const per = (k: string) => {
+        const m = new Map<string, string>();
+        for (const v of (o[k] as string[]) ?? []) {
+          const named = /^([a-z0-9][a-z0-9_-]{0,63})=(.+)$/.exec(v);
+          if (named) m.set(named[1], named[2]);
+          else if (paths.length === 1) m.set("", v);
+          else die(`--${k}: with several projects, write NAME=DIR`);
+        }
+        return m;
+      };
+      const fx = per("fixtures"), outs = per("out");
+      if (paths.length !== 1 && o.name) die("--name applies to a single --project; for several, use --project NAME=PATH");
       const projects = paths.map((s) => {
         const [name, path] = s.includes("=") ? (s.split("=", 2) as [string, string]) : [(o.name as string) ?? d.basename(resolve(s)).toLowerCase().replace(/[^a-z0-9_-]/g, "-"), s];
-        return { name, path, fixtures: o.fixtures as string | undefined, out: o.out as string | undefined };
+        return { name, path, fixtures: fx.get(name) ?? fx.get(""), out: outs.get(name) ?? outs.get("") };
       });
+      const plan = d.planUp(projects, { idleS: Number(o.idle ?? 7200), maxS: Number(o.max ?? 43200) });
+      console.log(`mounts for ${plan.name} (each at the same path inside):`);
+      for (const m of plan.mounts) console.log(`  ${m.src} → ${m.src} (${m.readonly ? "ro" : "rw"})`);
+      if (o["dry-run"]) { console.log("dry run: nothing started"); return; }
       if (o.rebuild) d.buildImage(false);
       const t0 = performance.now();
-      const r = d.up(projects, { idleS: Number(o.idle ?? 7200), maxS: Number(o.max ?? 43200) });
+      const r = d.startUp(plan);
       console.log(`started ${r.name} (image ${r.image.slice(0, 19)}…) in ${sec(performance.now() - t0)}`);
-      for (const m of r.mounts) console.log(`  mounted ${m.readonly ? "read-only " : "read-write"} ${m.src}`);
       console.log(`MCP: docker exec -i ${r.name} ha-mockup-mcp`);
       return;
     }

@@ -7,5 +7,6 @@ cd "$(dirname "$0")/.."
 bun install --frozen-lockfile >/dev/null
 scripts/check-paths.sh
 bun test/static.ts
+bun test/paths.ts
 if [ "${1:-}" != "--no-local" ]; then bun test/local.ts; fi
 bun test/docker.ts

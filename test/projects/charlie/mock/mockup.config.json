@@ -1,0 +1,5 @@
+{
+  "bundle": "dist/demo-card.js",
+  "element": "demo-card",
+  "fixtures": "../alpha-private"
+}

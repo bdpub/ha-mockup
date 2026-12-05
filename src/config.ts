@@ -1,7 +1,7 @@
 // The consumer's mockup.config.json, and where ha-mockup may read and write: every path is realpath'd (symlinks
 // resolved) and must sit under an allowed root; names are plain file names, never paths.
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { MockupError } from "./chrome";
 
@@ -10,23 +10,55 @@ export const CONFIG_NAME = "mockup.config.json";
 const real = (p: string) => { try { return realpathSync(p); } catch { return undefined; } };
 export const within = (p: string, root: string) => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
 
-/** The folder that holds the current repo (the nearest folder above the current one with a .git), else the current folder's parent. */
-export function devRoot(): string {
-  if (process.env.HA_DEV_ROOT) return process.env.HA_DEV_ROOT;
-  for (let d = process.cwd(); dirname(d) !== d; d = dirname(d)) if (existsSync(join(d, ".git"))) return dirname(d);
-  return dirname(process.cwd());
+/** A path with a folder or file whose name starts with a dot (.config, .ssh, .git, .storage): never read or mounted. */
+const DOT = /(^|[/\\])\.[^/\\]/;
+export function noHidden(p: string, what: string): string {
+  if (DOT.test(p)) throw new MockupError(`${what}: refusing a hidden (dot) folder or file in ${p}`);
+  return p;
+}
+const homeDir = () => real(homedir()) ?? homedir();
+
+/** An allowed root may not be /, the home folder, or a folder above it, nor hidden. */
+export function checkRoot(r: string, what = "allowed root"): string {
+  noHidden(r, what);
+  if (r === "/" || within(homeDir(), r)) throw new MockupError(`${what}: refusing ${r} (/, the home folder or above)`);
+  return r;
 }
 
-/** HA_MOCKUP_ALLOWED_ROOTS (":"-separated), else HA_DEV_ROOT (default: the folder holding the current repo) and the current folder. */
+/** The roots set on purpose: HA_MOCKUP_ALLOWED_ROOTS (":"-separated), else HA_DEV_ROOT; undefined when neither is set. */
+export function explicitRoots(): string[] | undefined {
+  const raw = process.env.HA_MOCKUP_ALLOWED_ROOTS || process.env.HA_DEV_ROOT;
+  if (!raw) return undefined;
+  return [...new Set(raw.split(":").filter(Boolean).map((p) => {
+    const r = real(resolve(noHidden(resolve(p), "allowed root")));
+    if (!r) throw new MockupError(`allowed root not found: ${p}`);
+    return checkRoot(r);
+  }))];
+}
+
+/** The repo that holds the current folder (nearest folder with a .git), if any. */
+export function currentRepo(start = process.cwd()): string | undefined {
+  for (let d = start; ; d = dirname(d)) {
+    if (existsSync(join(d, ".git"))) return real(d);
+    if (dirname(d) === d) return undefined;
+  }
+}
+
+/** Where ha-mockup may read: the explicit roots, else only the repo that holds the current folder (never its parent). */
 export function allowedRoots(): string[] {
-  const list = process.env.HA_MOCKUP_ALLOWED_ROOTS ? process.env.HA_MOCKUP_ALLOWED_ROOTS.split(":") : [devRoot(), process.cwd()];
-  return [...new Set(list.filter(Boolean).map((p) => real(resolve(p))).filter((p): p is string => !!p))];
+  const ex = explicitRoots();
+  if (ex) return ex;
+  const repo = currentRepo();
+  return repo ? [checkRoot(repo, "current repo")] : [];
 }
 
-/** The real path of an existing `p`, which must be under one of `roots`. */
+/** The real path of an existing `p`, which must be under one of `roots` and not hidden (checked before anything is read). */
 export function realUnder(p: string, roots: string[], what: string): string {
+  noHidden(resolve(p), what);
+  if (!roots.length) throw new MockupError(`${what}: no allowed folders here; run inside the project's git repo, or set HA_DEV_ROOT`);
   const r = real(p);
   if (!r) throw new MockupError(`${what} not found: ${p}`);
+  noHidden(r, what);
   if (!roots.some((root) => within(r, root))) throw new MockupError(`${what} is outside the allowed folders: ${r}`);
   return r;
 }
@@ -110,7 +142,7 @@ export function loadConfig(project: string | undefined, roots = allowedRoots()):
     scenarios: inProject(j.scenarios, "scenarios", "mock/scenarios")!,
     variants: inProject(j.variants, "variants", "mock/variants", false)!,
     out,
-    fixtures: typeof j.fixtures === "string" ? fixturesDir(j.fixtures, root, roots) : undefined,
+    fixtures: typeof j.fixtures === "string" ? configFixtures(j.fixtures, root, file) : undefined,
     hooks: (Array.isArray(j.hooks) ? j.hooks : typeof j.hooks === "string" ? [j.hooks] : []).map((h) => inProject(h, "hook")!),
     icons: inProject(j.icons, "icons", undefined, false),
     width: typeof j.width === "number" && j.width >= 200 && j.width <= 1200 ? j.width : 390,
@@ -119,9 +151,19 @@ export function loadConfig(project: string | undefined, roots = allowedRoots()):
   };
 }
 
-/** A private fixtures folder: under the allowed roots (relative paths are taken from the project). */
-export function fixturesDir(p: string, root: string, roots = allowedRoots()): string {
-  return realUnder(resolve(root, p), roots, "fixtures folder");
+/** "fixtures" in a config: only inside an explicitly allowed root, so a cloned repo can't pull in a sibling silently. */
+function configFixtures(p: string, root: string, file: string): string {
+  const ex = explicitRoots();
+  if (!ex) throw new MockupError(`"fixtures" in ${file} is only used inside an explicitly allowed folder: set HA_DEV_ROOT (or HA_MOCKUP_ALLOWED_ROOTS), or pass --fixtures`);
+  return realUnder(resolve(root, p), ex, "fixtures folder (from the config)");
+}
+
+/** The output folder may not be, hold, or sit inside the folders a render loads code or data from. */
+export function checkOut(out: string, c: Config): string {
+  // folders read by name (scenarios, variants) or holding the bundle: no overlap at all; single files (hooks, icons): not inside
+  for (const x of [c.scenarios, c.variants, dirname(c.bundle)]) if (within(out, x) || within(x, out)) throw new MockupError(`output folder ${out} overlaps ${x}, which a render loads from`);
+  for (const f of [...c.hooks, ...(c.icons ? [c.icons] : [])]) if (within(f, out)) throw new MockupError(`output folder ${out} holds ${f}, which a render loads`);
+  return out;
 }
 
 export const tmpRoot = () => real(tmpdir())!;

@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { MockupError } from "./chrome";
-import { type Config, CONFIG_NAME, allowedRoots, configIn, loadConfig, realUnder, within } from "./config";
+import { type Config, CONFIG_NAME, allowedRoots, checkOut, configIn, loadConfig, realUnder, within, writableUnder } from "./config";
 
 const HERE = resolve(dirname(import.meta.path), "..");
 export const VERSION = (await Bun.file(join(HERE, "package.json")).json()).version as string;
@@ -32,11 +32,12 @@ export function imageId(): string | undefined {
 }
 
 /** A host path the container may see: real, under the launcher's allowlist, not $HOME or /, and no , : = or newline. */
+const BAD = /[,:="\n\r]/; // these change how docker parses --mount and -e values
 export function checkHostPath(p: string, what: string): string {
-  if (/[,:=\n\r]/.test(p)) throw new MockupError(`${what}: paths with , : = or a newline are refused`);
+  if (BAD.test(p)) throw new MockupError(`${what}: paths with , : = " or a newline are refused`);
   const r = realUnder(resolve(p), allowedRoots(), what);
-  if (r === "/" || r === realpathSync(homedir())) throw new MockupError(`${what}: refusing ${r}`);
-  if (/[,:=\n\r]/.test(r)) throw new MockupError(`${what}: paths with , : = or a newline are refused`);
+  if (r === "/" || within(realpathSync(homedir()), r)) throw new MockupError(`${what}: refusing ${r} (/, the home folder or above)`);
+  if (BAD.test(r)) throw new MockupError(`${what}: paths with , : = " or a newline are refused`);
   return r;
 }
 
@@ -59,11 +60,13 @@ function mountsFor(p: UpProject): { mounts: Mount[]; entry: { name: string; conf
   for (const m of mounts) if (!within(m.src, c.root)) throw new MockupError(`project ${p.name}: ${m.src} is outside the project`);
   if (mounts.some((m) => m.src === c.root)) throw new MockupError(`project ${p.name}: refusing to mount the whole project; keep the bundle and mock files in sub-folders`);
   let fixtures: string | undefined, out: string | undefined;
+  // fixtures: from --fixtures, or from the config (loadConfig accepts that only inside an explicitly allowed root)
   const fx = p.fixtures ?? c.fixtures;
   if (fx) { fixtures = checkHostPath(fx, `fixtures of ${p.name}`); mounts.push({ src: fixtures, readonly: true }); }
   if (p.out) {
-    mkdirSync(resolve(p.out), { recursive: true, mode: 0o755 });
-    out = checkHostPath(p.out, `output folder of ${p.name}`);
+    checkOut(resolve(p.out), c);
+    out = writableUnder(p.out, allowedRoots(), `output folder of ${p.name}`);
+    checkOut(checkHostPath(out, `output folder of ${p.name}`), c);
     mounts.push({ src: out, readonly: false });
   }
   return { mounts, entry: { name: p.name, config: c.file, fixtures, out } };
@@ -84,7 +87,9 @@ export function removeLeftovers(): string[] {
   return found.map((l) => l.split(" ")[1]);
 }
 
-export function up(projects: UpProject[], opts: { idleS: number; maxS: number }): { name: string; image: string; mounts: Mount[] } {
+export interface Plan { name: string; mounts: Mount[]; args: string[] }
+/** Check everything and build the docker run command; nothing starts. */
+export function planUp(projects: UpProject[], opts: { idleS: number; maxS: number }): Plan {
   if (!projects.length) throw new MockupError("up needs at least one --project PATH");
   const names = new Set<string>();
   const all: Mount[] = [];
@@ -97,8 +102,6 @@ export function up(projects: UpProject[], opts: { idleS: number; maxS: number })
     return m.entry;
   });
   const mounts = [...new Map(all.map((m) => [m.src, m])).values()];
-  const image = imageId() ?? buildImage();
-  removeLeftovers();
   const name = containerName();
   const args = [
     "run", "-d", "--rm", "--name", name, "--init",
@@ -111,12 +114,20 @@ export function up(projects: UpProject[], opts: { idleS: number; maxS: number })
     "-e", `HA_MOCKUP_ALLOWED_ROOTS=${mounts.map((m) => m.src).join(":")}`,
     "-e", `HA_MOCKUP_IDLE_S=${opts.idleS}`, "-e", `HA_MOCKUP_MAX_S=${opts.maxS}`,
     ...mounts.flatMap((m) => ["--mount", `type=bind,src=${m.src},dst=${m.src}${m.readonly ? ",readonly" : ""}`]),
-    image,
   ];
-  const r = docker(args);
-  if (!r.ok) throw new MockupError(`docker run failed: ${r.err.split("\n").slice(-3).join(" ")}`);
-  return { name, image, mounts };
+  return { name, mounts, args };
 }
+
+/** Start the planned container (replacing any of ours), by image ID. */
+export function startUp(plan: Plan): { name: string; image: string; mounts: Mount[] } {
+  const image = imageId() ?? buildImage();
+  removeLeftovers();
+  const r = docker([...plan.args, image]);
+  if (!r.ok) throw new MockupError(`docker run failed: ${r.err.split("\n").slice(-3).join(" ")}`);
+  return { name: plan.name, image, mounts: plan.mounts };
+}
+
+export const up = (projects: UpProject[], opts: { idleS: number; maxS: number }) => startUp(planUp(projects, opts));
 
 export function down(): string[] {
   return removeLeftovers();

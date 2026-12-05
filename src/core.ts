@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Browser, MockupError, type Served, type Shot } from "./chrome";
-import { type Config, safeName, within } from "./config";
+import { type Config, allowedRoots, realUnder, safeName, within } from "./config";
 import { iconNames, icons } from "./icons";
 import { pngSize } from "./png";
 import { release, reserve, touchActivity } from "./procs";
@@ -80,6 +80,7 @@ export interface ListItem { name: string; description: string }
 const names = (d: string | undefined, exts: RegExp) =>
   d && existsSync(d) ? [...new Set(readdirSync(d).filter((f) => exts.test(f)).map((f) => f.replace(exts, "")))].filter((n) => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(n)).sort() : [];
 export function list(c: Config, fixtures?: string): { scenarios: ListItem[]; variants: ListItem[] } {
+  if (fixtures) fixtures = realUnder(fixtures, allowedRoots(), "fixtures folder");
   const scen = [...new Set([...names(fixtures, /\.json$/), ...names(c.scenarios, /\.json$/)])].map((n) => {
     let d = "";
     try { d = clean(loadScenario(c, n, fixtures).data.about, 160); } catch { d = "(unreadable)"; }
@@ -178,6 +179,7 @@ export async function render(c: Config, req: RenderRequest, browser: () => Promi
   for (const t of themes) if (t !== "light" && t !== "dark") throw new MockupError("themes are light and dark");
   if (new Set(themes).size !== themes.length) throw new MockupError("a theme is listed twice");
   const timeoutS = Math.min(LIMITS.timeoutS, Math.max(5, req.timeoutS ?? 60));
+  if (req.fixtures) req = { ...req, fixtures: realUnder(req.fixtures, allowedRoots(), "fixtures folder") };
   const sc = loadScenario(c, req.scenario, req.fixtures);
   const variants = variantsN.map((n) => loadVariant(c, n, req.fixtures));
   const hRaw = req.height ?? (typeof sc.data.height === "number" ? sc.data.height : c.height);
