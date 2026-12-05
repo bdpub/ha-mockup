@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { MockupError } from "./chrome";
-import { type Config, CONFIG_NAME, allowedRoots, loadConfig, realUnder, within } from "./config";
+import { type Config, CONFIG_NAME, allowedRoots, configIn, loadConfig, realUnder, within } from "./config";
 
 const HERE = resolve(dirname(import.meta.path), "..");
 export const VERSION = (await Bun.file(join(HERE, "package.json")).json()).version as string;
@@ -46,13 +46,16 @@ interface Mount { src: string; readonly: boolean }
 /** What one project needs inside: its config file, the bundle's folder, scenarios, variants, hooks, icons; fixtures and output if given. */
 function mountsFor(p: UpProject): { mounts: Mount[]; entry: { name: string; config: string; fixtures?: string; out?: string } } {
   const root = checkHostPath(p.path, `project ${p.name}`);
-  const c: Config = loadConfig(statSync(root).isDirectory() ? join(root, CONFIG_NAME) : root);
+  const c: Config = loadConfig(statSync(root).isDirectory() ? (configIn(root) ?? join(root, CONFIG_NAME)) : root);
   if (!existsSync(c.bundle)) throw new MockupError(`project ${p.name}: no bundle at ${c.bundle} (build the card first)`);
   const ro = (src: string) => ({ src: checkHostPath(src, `project ${p.name}`), readonly: true });
-  const mounts: Mount[] = [ro(c.file), ro(dirname(c.bundle)), ro(c.scenarios)];
-  if (existsSync(c.variants)) mounts.push(ro(c.variants));
-  for (const h of c.hooks) mounts.push(ro(h));
-  if (c.icons && existsSync(c.icons)) mounts.push(ro(c.icons));
+  // the whole mock/ folder (config, scenarios, variants, hooks: edits and new files show up without `up` again),
+  // the bundle's folder, and anything the config names outside mock/ on its own
+  const mock = join(c.root, "mock");
+  const mounts: Mount[] = [...(existsSync(mock) ? [ro(mock)] : []), ro(dirname(c.bundle))];
+  const covered = (x: string) => mounts.some((m) => within(x, m.src));
+  for (const x of [c.file, c.scenarios, ...(existsSync(c.variants) ? [c.variants] : []), ...c.hooks, ...(c.icons && existsSync(c.icons) ? [c.icons] : [])])
+    if (!covered(x)) mounts.push(ro(x));
   for (const m of mounts) if (!within(m.src, c.root)) throw new MockupError(`project ${p.name}: ${m.src} is outside the project`);
   if (mounts.some((m) => m.src === c.root)) throw new MockupError(`project ${p.name}: refusing to mount the whole project; keep the bundle and mock files in sub-folders`);
   let fixtures: string | undefined, out: string | undefined;

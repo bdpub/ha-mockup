@@ -3,7 +3,7 @@
 // and the container's own (watchdog, inside-status, render-json). README "Usage".
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { type Config, CONFIG_NAME, allowedRoots, loadConfig, safeName, writableUnder, tmpRoot } from "../src/config";
+import { type Config, CONFIG_NAME, allowedRoots, configIn, loadConfig, safeName, writableUnder, tmpRoot } from "../src/config";
 import { MockupError, list, render, warmBrowser, type RenderResult } from "../src/core";
 import { STATE, sockets, stateDir, teardown, verify } from "../src/procs";
 
@@ -35,7 +35,8 @@ render options:
   --out DIR          where the PNGs go
   --build            run the config's "build" command first (local only; the container never builds)
   --timeout S        stop the render after S seconds (default 60, at most 120)
-environment: CHROME (local browser), HA_MOCKUP_ALLOWED_ROOTS (":"-separated; default ~/src and the current folder)`;
+environment: CHROME (local browser); HA_MOCKUP_ALLOWED_ROOTS (":"-separated) — default HA_DEV_ROOT, else the folder
+holding the current repo, and the current folder`;
 
 function die(msg: string, code = 2): never {
   console.error(msg);
@@ -202,7 +203,7 @@ async function main() {
       const projects = ((o.project as string[]) ?? []).map((s) => {
         const [name, path] = s.includes("=") ? (s.split("=") as [string, string]) : ["project", s];
         safeName(name, "project");
-        return { name, config: existsSync(path) && statSync(path).isDirectory() ? join(resolve(path), CONFIG_NAME) : resolve(path), fixtures: fx.get(name) ? resolve(fx.get(name)!) : undefined };
+        return { name, config: existsSync(path) && statSync(path).isDirectory() ? (configIn(resolve(path)) ?? join(resolve(path), CONFIG_NAME)) : resolve(path), fixtures: fx.get(name) ? resolve(fx.get(name)!) : undefined };
       });
       return serve(projects);
     }

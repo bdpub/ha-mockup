@@ -7,7 +7,7 @@ container per user (`ha-mockup up`). Public repo: no personal data (names, place
 ## Design principles
 Shared by all of the owner's projects; one source, imported here:
 
-@~/src/home-assistant/docs/design-principles.md
+@../home-assistant/docs/design-principles.md
 
 ## Rules for this repo (from the v0.1.0 security review)
 - Never open a port: stdio only for MCP, a CDP pipe for Chromium (never `--remote-debugging-port`), no HTTP server.
@@ -16,7 +16,8 @@ Shared by all of the owner's projects; one source, imported here:
 - Tool arguments only pick names (`^[a-z0-9][a-z0-9_-]{0,63}$`); every file is realpath'd inside its folder; scripts
   only from the project's own variants folder; the server never builds.
 - Chromium: every request answered from memory or failed; a fresh browser context per render; no network.
-- Dependencies: only `@modelcontextprotocol/sdk`, pinned exactly; `bun.lock` committed; images by digest.
+- Dependencies: none at runtime (the MCP transport is `src/jsonrpc.ts`); the MCP SDK only for tests, pinned exactly;
+  `bun.lock` committed; images by digest.
 
 ## Tests
 `scripts/test.sh` (static, local mode with this Mac's Chrome, then the container end to end; needs Docker).

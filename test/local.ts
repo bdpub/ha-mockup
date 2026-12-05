@@ -1,6 +1,6 @@
 // Local mode (this machine's Chrome, sandbox on): sizes, no egress, fresh state per render in a warm browser, path
 // checks, fixtures scripts ignored, and nothing left behind (no Chrome, no profile, no socket, no stray file).
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig } from "../src/config";
 import { MockupError, render, warmBrowser } from "../src/core";
@@ -11,7 +11,7 @@ const ROOT = join(import.meta.dir, "..");
 process.env.HA_MOCKUP_ALLOWED_ROOTS = ROOT;
 let failed = 0;
 const ok = (cond: unknown, what: string) => { console.log(`${cond ? "ok  " : "FAIL"} ${what}`); if (!cond) failed++; };
-const snapshot = (dir: string): string[] => existsSync(dir) ? readdirSync(dir, { recursive: true }).map(String).sort().map((f) => `${f} ${statSync(join(dir, f)).mtimeMs}`) : [];
+const snapshot = (dir: string): string[] => existsSync(dir) ? readdirSync(dir, { recursive: true }).map(String).sort().map((f) => `${f} ${lstatSync(join(dir, f)).mtimeMs}`) : [];
 const throws = async (f: () => unknown, re: RegExp) => { try { await f(); return false; } catch (e) { return e instanceof MockupError && re.test(e.message); } };
 
 const before = { repo: snapshot(join(ROOT, "test")), example: snapshot(join(ROOT, "example")), state: readdirSync(STATE, { withFileTypes: true }).length };
@@ -49,6 +49,34 @@ try {
 } finally {
   await b.close();
 }
+// the built-in MCP transport, checked with the official SDK's client (local mode, this machine's Chrome)
+{
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+  const c = new Client({ name: "test", version: "0" });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [join(ROOT, "bin/ha-mockup.ts"), "mcp", "--local", "--project", `alpha=${join(ROOT, "test/projects/alpha")}`], stderr: "ignore", env: { ...process.env, HA_MOCKUP_ALLOWED_ROOTS: ROOT } as Record<string, string> }));
+  ok(c.getServerVersion()?.name === "ha-mockup", "MCP: the SDK client initializes against the built-in transport");
+  const tools = await c.listTools();
+  ok(tools.tools.map((t) => t.name).sort().join() === "list_scenarios,render_mockup,teardown", "MCP: tools/list");
+  await c.ping();
+  const l: any = await c.callTool({ name: "list_scenarios", arguments: {} });
+  ok(/"room"/.test(l.content[0].text), "MCP: list_scenarios");
+  const r: any = await c.callTool({ name: "render_mockup", arguments: { scenario: "room" } });
+  ok(!r.isError && r.content.some((x: any) => x.type === "image" && x.mimeType === "image/png"), "MCP: render_mockup returns a PNG image");
+  const bad: any = await c.callTool({ name: "render_mockup", arguments: { scenario: "room", out: "/etc" } });
+  ok(bad.isError && /unknown argument/.test(bad.content[0].text), "MCP: an unknown argument is refused");
+  await c.close();
+}
+{
+  const raw = Bun.spawnSync([process.execPath, join(ROOT, "bin/ha-mockup.ts"), "mcp", "--local", "--project", `alpha=${join(ROOT, "test/projects/alpha")}`], {
+    env: { ...process.env, HA_MOCKUP_ALLOWED_ROOTS: ROOT },
+    stdin: Buffer.from(["not json", "[1,2]", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "nope" }), JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "nope" } }), JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" })].join("\n") + "\n"),
+  });
+  const out = raw.stdout.toString().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const code = (id: unknown) => out.find((m) => m.id === id)?.error?.code;
+  ok(out.length === 5 && out.filter((m) => m.id === null).map((m) => m.error.code).join() === "-32700,-32600" && code(1) === -32601 && code(2) === -32602 && out.find((m) => m.id === 3)?.result, "MCP: parse errors, batches, unknown methods and tools get JSON-RPC errors; ping answers");
+}
+
 const v = verify();
 ok(v.ok, "no Chrome of ha-mockup and no listening port left");
 ok(!ps().some((x) => x.command.includes(STATE)), "no process names the state folder");

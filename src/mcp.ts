@@ -1,14 +1,13 @@
-// The MCP server: stdio only (no port, no HTTP). One process per client (`docker exec -i … ha-mockup-mcp`), with its
+// The MCP server: stdio only (no port, no HTTP; src/jsonrpc.ts is the transport). One process per client (`docker exec -i … ha-mockup-mcp`), with its
 // own warm Chromium for the session and a fresh browser context per render. Tool arguments only pick names: the
 // projects (and their private fixtures) were fixed when the container started. Nothing but JSON-RPC goes to stdout.
-import { mkdirSync, utimesSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { serveStdio } from "./jsonrpc";
+import pkg from "../package.json";
 import { type Config, allowedRoots, loadConfig, realUnder, safeName } from "./config";
 import { LIMITS, MockupError, clean, list, render, warmBrowser } from "./core";
-import { STATE, sockets, stateDir, teardownOwn } from "./procs";
+import { sockets, stateDir, teardownOwn, touchActivity } from "./procs";
 
 console.log = console.error; // stdout belongs to JSON-RPC
 console.info = console.error;
@@ -24,7 +23,7 @@ export function projectsFromEnv(): Project[] {
   } catch { return []; }
 }
 
-const VERSION = "0.1.0";
+const VERSION = pkg.version;
 const TOOLS = [
   {
     name: "render_mockup",
@@ -58,8 +57,6 @@ export async function serve(projects: Project[]) {
   const roots = allowedRoots();
   const browser = warmBrowser();
   stateDir();
-  const activity = join(STATE, "activity");
-  const touch = () => { try { if (!existsSync(activity)) writeFileSync(activity, ""); const t = new Date(); utimesSync(activity, t, t); } catch { /* best effort */ } };
 
   const pick = (name: unknown): { p: Project; c: Config; fixtures?: string } => {
     if (!projects.length) throw new MockupError("no project is mounted (start the container with: ha-mockup up --project PATH)");
@@ -77,23 +74,23 @@ export async function serve(projects: Project[]) {
   };
 
   const text = (s: string) => ({ type: "text" as const, text: s });
-  const server = new Server({ name: "ha-mockup", version: VERSION }, { capabilities: { tools: {} } });
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
-  server.setRequestHandler(CallToolRequestSchema, async (req) => {
-    touch();
-    const a = (req.params.arguments ?? {}) as Record<string, unknown>;
+  const call = async (name: string, a: Record<string, unknown>) => {
+    touchActivity();
     try {
-      if (req.params.name === "list_scenarios") {
+      const known = (TOOLS.find((t) => t.name === name)!.inputSchema as { properties: object }).properties;
+      const extra = Object.keys(a).filter((k) => !(k in known));
+      if (extra.length) throw new MockupError(`unknown argument: ${clean(extra[0], 40)}`);
+      if (name === "list_scenarios") {
         if (a.project === undefined && projects.length !== 1) return { content: [text(JSON.stringify({ projects: projects.map((p) => p.name) }, null, 1))] };
         const { p, c, fixtures } = pick(a.project);
         return { content: [text(JSON.stringify({ project: p.name, ...list(c, fixtures) }, null, 1))] };
       }
-      if (req.params.name === "teardown") {
+      if (name === "teardown") {
         await browser.close();
         const v = teardownOwn();
         return { content: [text(`teardown: Chromium of this session stopped; processes left: ${v.left}; open network sockets: ${v.sockets}; ${v.ok ? "verified" : "NOT CLEAN"}`)], isError: !v.ok };
       }
-      if (req.params.name !== "render_mockup") throw new MockupError("unknown tool");
+      if (name !== "render_mockup") throw new MockupError("unknown tool");
       const { p, c, fixtures } = pick(a.project);
       const strs = (x: unknown) => (x === undefined ? undefined : Array.isArray(x) && x.every((s) => typeof s === "string") ? (x as string[]) : (() => { throw new MockupError("expected a list of names"); })());
       if (typeof a.scenario !== "string") throw new MockupError("scenario must be a name");
@@ -138,7 +135,7 @@ export async function serve(projects: Project[]) {
       if (!(e instanceof MockupError)) console.error(e);
       return { content: [text(`error: ${clean(msg, 300)}`)], isError: true };
     }
-  });
+  };
 
   let closing = false;
   const shutdown = async (why: string) => {
@@ -150,9 +147,7 @@ export async function serve(projects: Project[]) {
     clearTimeout(t);
     process.exit(0);
   };
-  process.stdin.on("end", () => void shutdown("stdin closed"));
-  process.stdin.on("close", () => void shutdown("stdin closed"));
   for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(sig, () => void shutdown(sig));
   process.on("exit", () => browser.killNow());
-  await server.connect(new StdioServerTransport());
+  serveStdio({ name: "ha-mockup", version: VERSION }, TOOLS, call, () => void shutdown("stdin closed"));
 }

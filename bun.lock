@@ -4,7 +4,7 @@
   "workspaces": {
     "": {
       "name": "ha-mockup",
-      "dependencies": {
+      "devDependencies": {
         "@modelcontextprotocol/sdk": "1.32.2",
       },
     },

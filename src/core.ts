@@ -6,7 +6,7 @@ import { Browser, MockupError, type Served, type Shot } from "./chrome";
 import { type Config, safeName, within } from "./config";
 import { iconNames, icons } from "./icons";
 import { pngSize } from "./png";
-import { release, reserve } from "./procs";
+import { release, reserve, touchActivity } from "./procs";
 
 export { MockupError };
 const HERE = join(dirname(import.meta.path), "..");
@@ -169,6 +169,7 @@ function files(c: Config, req: RenderRequest, scenario: Json, variants: Variant[
 
 /** Render with `browser` (kept warm by the caller; a fresh browser context per render inside). */
 export async function render(c: Config, req: RenderRequest, browser: () => Promise<Browser>): Promise<RenderResult> {
+  touchActivity();
   const t0 = performance.now();
   const variantsN = req.variants?.length ? req.variants : ["today"];
   if (variantsN.length > LIMITS.variants) throw new MockupError(`at most ${LIMITS.variants} variants`);

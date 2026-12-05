@@ -3,7 +3,7 @@
 // when the render ends, fails or is interrupted. teardown() kills whatever a previous run left; verify() checks with
 // ps and lsof that no process of the tool and no listening port remains.
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 
@@ -197,4 +197,15 @@ export function teardownOwn(): { ok: boolean; left: number; sockets: number } {
   save(entries().filter((e) => e.owner !== process.pid));
   const s = process.env.HA_MOCKUP_IN_CONTAINER === "1" ? sockets().count : Number(spawnSync("lsof", ["-nP", "-a", "-i", "-p", String(process.pid)], { encoding: "utf8" }).stdout.split("\n").slice(1).filter(Boolean).length);
   return { ok: left === 0 && s === 0, left, sockets: s };
+}
+
+/** Every tool call and every render marks the time: the container's watchdog stops it after a long idle stretch. */
+export function touchActivity() {
+  try {
+    stateDir();
+    const f = join(STATE, "activity");
+    if (!existsSync(f)) writeFileSync(f, "");
+    const t = new Date();
+    utimesSync(f, t, t);
+  } catch { /* best effort */ }
 }

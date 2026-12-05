@@ -1,20 +1,26 @@
 // The consumer's mockup.config.json, and where ha-mockup may read and write: every path is realpath'd (symlinks
 // resolved) and must sit under an allowed root; names are plain file names, never paths.
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { MockupError } from "./chrome";
 
 export const CONFIG_NAME = "mockup.config.json";
 
-const home = (p: string) => (p === "~" ? homedir() : p.startsWith("~/") ? join(homedir(), p.slice(2)) : p);
 const real = (p: string) => { try { return realpathSync(p); } catch { return undefined; } };
 export const within = (p: string, root: string) => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
 
-/** HA_MOCKUP_ALLOWED_ROOTS (":"-separated), else ~/src and the current folder. */
+/** The folder that holds the current repo (the nearest folder above the current one with a .git), else the current folder's parent. */
+export function devRoot(): string {
+  if (process.env.HA_DEV_ROOT) return process.env.HA_DEV_ROOT;
+  for (let d = process.cwd(); dirname(d) !== d; d = dirname(d)) if (existsSync(join(d, ".git"))) return dirname(d);
+  return dirname(process.cwd());
+}
+
+/** HA_MOCKUP_ALLOWED_ROOTS (":"-separated), else HA_DEV_ROOT (default: the folder holding the current repo) and the current folder. */
 export function allowedRoots(): string[] {
-  const list = process.env.HA_MOCKUP_ALLOWED_ROOTS ? process.env.HA_MOCKUP_ALLOWED_ROOTS.split(":") : [join(homedir(), "src"), process.cwd()];
-  return [...new Set(list.filter(Boolean).map((p) => real(resolve(home(p)))).filter((p): p is string => !!p))];
+  const list = process.env.HA_MOCKUP_ALLOWED_ROOTS ? process.env.HA_MOCKUP_ALLOWED_ROOTS.split(":") : [devRoot(), process.cwd()];
+  return [...new Set(list.filter(Boolean).map((p) => real(resolve(p))).filter((p): p is string => !!p))];
 }
 
 /** The real path of an existing `p`, which must be under one of `roots`. */
@@ -27,7 +33,7 @@ export function realUnder(p: string, roots: string[], what: string): string {
 
 /** A folder to write into (created if missing), under `roots`; its existing part must not lead elsewhere through a symlink. */
 export function writableUnder(p: string, roots: string[], what: string): string {
-  const abs = resolve(home(p));
+  const abs = resolve(p);
   let d = abs;
   while (!existsSync(d)) d = dirname(d);
   const target = join(realUnder(d, roots, what), abs.slice(d.length)); // the missing part can't hold a symlink
@@ -44,7 +50,7 @@ export function safeName(n: string, what: string): string {
 
 export interface Config {
   file: string;
-  root: string; // the config file's folder (real path); every project path below must be inside it
+  root: string; // the project folder (real path): the config's folder, or the one above mock/; every path below is inside it
   bundle: string; // the card's built JS file
   element: string; // its custom element tag
   module: boolean; // load the bundle as an ES module
@@ -60,26 +66,33 @@ export interface Config {
   pin_dialogs: boolean;
 }
 
+/** Where a project keeps its config: mock/mockup.config.json (preferred: the container then sees edits to it live) or mockup.config.json. */
+export function configIn(dir: string): string | undefined {
+  return [join(dir, "mock", CONFIG_NAME), join(dir, CONFIG_NAME)].find((f) => existsSync(f));
+}
+/** The project root of a config file: its folder, or the folder above when the config sits in mock/. */
+export const projectRoot = (file: string) => (basename(dirname(file)) === "mock" ? dirname(dirname(file)) : dirname(file));
 function findConfig(start: string): string | undefined {
   for (let d = start; ; d = dirname(d)) {
-    if (existsSync(join(d, CONFIG_NAME))) return join(d, CONFIG_NAME);
+    const f = configIn(d);
+    if (f) return f;
     if (dirname(d) === d) return undefined;
   }
 }
 
 /** `project` is a folder holding mockup.config.json, or the file itself; default: the current folder or above. */
 export function loadConfig(project: string | undefined, roots = allowedRoots()): Config {
-  let f = project ? resolve(home(project)) : findConfig(process.cwd());
+  let f = project ? resolve(project) : findConfig(process.cwd());
   if (!f) throw new MockupError(`no ${CONFIG_NAME} here or above (pass a project folder)`);
-  if (existsSync(f) && statSync(f).isDirectory()) f = join(f, CONFIG_NAME);
+  if (existsSync(f) && statSync(f).isDirectory()) f = configIn(f) ?? join(f, CONFIG_NAME);
   const file = realUnder(f, roots, "project config");
-  const root = dirname(file);
+  const root = projectRoot(file);
   let j: Record<string, unknown>;
   try { j = JSON.parse(readFileSync(file, "utf8")); } catch { throw new MockupError(`not valid JSON: ${file}`); }
   const inProject = (x: unknown, what: string, dflt?: string, must = true) => {
     const v = typeof x === "string" ? x : dflt;
     if (v === undefined) return undefined;
-    if (isAbsolute(v) || v.startsWith("~")) throw new MockupError(`${what} must be a path inside the project, relative to ${CONFIG_NAME}`);
+    if (isAbsolute(v) || v.startsWith("~")) throw new MockupError(`${what} must be a path inside the project, relative to the project folder`);
     const p = resolve(root, v);
     if (!must && !existsSync(p)) return p;
     return realUnder(p, [root], what);
@@ -108,7 +121,7 @@ export function loadConfig(project: string | undefined, roots = allowedRoots()):
 
 /** A private fixtures folder: under the allowed roots (relative paths are taken from the project). */
 export function fixturesDir(p: string, root: string, roots = allowedRoots()): string {
-  return realUnder(resolve(root, home(p)), roots, "fixtures folder");
+  return realUnder(resolve(root, p), roots, "fixtures folder");
 }
 
 export const tmpRoot = () => real(tmpdir())!;

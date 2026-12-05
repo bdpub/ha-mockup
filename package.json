@@ -1,6 +1,6 @@
 {
   "name": "ha-mockup",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Side-by-side mockups of Home Assistant custom cards: light and dark, design variants, rendered by headless Chromium from memory. CLI and stdio MCP server; runs in a locked-down container.",
   "license": "MIT",
   "type": "module",
@@ -8,9 +8,19 @@
     "ha-mockup": "bin/ha-mockup.ts",
     "ha-mockup-mcp": "bin/ha-mockup-mcp.ts"
   },
-  "files": ["bin", "src", "harness", "icons", "docker", "README.md", "LICENSE"],
-  "engines": { "bun": ">=1.4.5" },
-  "dependencies": {
+  "files": [
+    "bin",
+    "src",
+    "harness",
+    "icons",
+    "docker",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "bun": ">=1.4.5"
+  },
+  "devDependencies": {
     "@modelcontextprotocol/sdk": "1.32.2"
   }
 }

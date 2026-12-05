@@ -22,8 +22,8 @@ COPY docker/fonts.conf /etc/fonts/local.conf
 RUN fc-cache -f >/dev/null
 
 WORKDIR /app
-COPY package.json bun.lock ./
-RUN bun install --production --frozen-lockfile --ignore-scripts
+# no runtime dependencies (the MCP transport is src/jsonrpc.ts); the SDK is used by the tests only
+COPY package.json ./
 COPY bin bin
 COPY src src
 COPY harness harness

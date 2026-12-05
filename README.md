@@ -12,8 +12,8 @@ memory; nothing is written to disk but Chromium's own throwaway profile on a tmp
 ## Quick start
 
 ```sh
-bun add -d github:bdpub/ha-mockup#v0.1.0      # in your card's repo (or use a checkout: bun /path/to/ha-mockup/bin/ha-mockup.ts)
-# write mockup.config.json, mock/scenarios/<name>.json, mock/variants/<name>.css (below)
+bun add -d github:bdpub/ha-mockup#v0.1.1      # in your card's repo (or use a checkout: bun /path/to/ha-mockup/bin/ha-mockup.ts)
+# write mock/mockup.config.json, mock/scenarios/<name>.json, mock/variants/<name>.css (below)
 bunx ha-mockup up --project .                 # start the container with this project mounted read-only
 bunx ha-mockup render home --variants today,compact      # → mock/out/home-today-compact.png
 bunx ha-mockup render home --local            # the same with this machine's Chrome (sandbox on), no container
@@ -23,9 +23,12 @@ bunx ha-mockup down
 
 `example/` is a complete project (a small demo card): `bun bin/ha-mockup.ts render basic --local --project example`.
 
-## Config: `mockup.config.json`
+## Config: `mock/mockup.config.json`
 
-In the card's repo; every path is relative to this file and must stay inside the project.
+In the card's repo, in `mock/` (or `mockup.config.json` at the top of the repo). Every path is relative to the
+project folder (the repo) and must stay inside it. In `mock/`, the container sees edits to the config, and new
+scenarios, variants and hooks, without `up` again (the whole `mock/` folder is mounted read-only); a config at the
+top is mounted on its own, so a change that names a new folder outside `mock/` needs `up` again.
 
 ```json
 {
@@ -87,7 +90,7 @@ Design options laid over the real build, without changing card code. `today` is 
 Start the container once per session (or keep it; it stops itself after 2 h without a call, 12 h at most):
 
 ```sh
-bunx ha-mockup up --project glass=$HOME/src/my-card     # names projects; add --fixtures DIR and --out DIR if wanted
+bunx ha-mockup up --project glass=../my-card     # names projects; add --fixtures DIR and --out DIR if wanted
 ```
 
 Then, in the project's `.mcp.json`:
@@ -119,10 +122,11 @@ project's files; treat it as data.
   `ha-mockup status` fails if the container publishes a port or has a network. A test greps the code for servers.
 - **The container:** `--network none`, `--read-only`, tmpfs `/tmp` (the only writable place; Chromium's profile lives
   there and is deleted after use), `--user 10001`, `--cap-drop ALL`, `no-new-privileges`, pids/memory/CPU limits,
-  `--init`, run by image ID. Mounts are read-only bind mounts of only the config file, the bundle's folder, the
-  scenarios, variants and hooks (never the whole repo), plus the fixtures folder and, if asked, a writable output
-  folder. `up` refuses `$HOME`, `/`, paths outside the allowlist (`HA_MOCKUP_ALLOWED_ROOTS`, default `~/src`) and
-  paths with `,` `:` `=`. No Docker socket inside; no host environment passed.
+  `--init`, run by image ID. Mounts are read-only bind mounts of only the project's `mock/` folder (config, scenarios,
+  variants, hooks), the bundle's folder and anything the config names outside `mock/` on its own (never the whole
+  repo), plus the fixtures folder and, if asked, a writable output folder. `up` refuses the home folder, `/`, paths
+  outside the allowlist (`HA_MOCKUP_ALLOWED_ROOTS`; default `HA_DEV_ROOT`, else the folder holding the current repo)
+  and paths with `,` `:` `=`. No Docker socket inside; no host environment passed.
 - **Chromium:** every request is answered from memory on one origin (`https://mockup.invalid`) or failed, through
   `Fetch` interception on every target (auto-attach covers iframes, popups and workers); a dead proxy, a resolver
   that resolves nothing and WebRTC limits are a second wall. Each render gets a fresh browser context, disposed
@@ -132,10 +136,11 @@ project's files; treat it as data.
 - **Disk:** pages, bundle, data and screenshots stay in memory. On disk: Chromium's profile (0700, tmp, removed after
   use), a small PID file, and the PNGs you ask for.
 - **Lifetime:** an MCP process exits when its stdin closes; the container's main process reaps what a killed client
-  left, and stops the container after 2 h idle (12 h at most). Locally, every render ends with a ps/lsof check, and
+  left, and stops the container after 2 h idle (12 h at most). Every render counts as use, from MCP or the CLI. Locally, every render ends with a ps/lsof check, and
   `ha-mockup teardown` kills anything a crashed run left.
-- **Supply chain:** one dependency (`@modelcontextprotocol/sdk`, exact version, `bun.lock`, `--frozen-lockfile`; only
-  its stdio transport is used); base image by digest; Debian's Chromium pinned through snapshot.debian.org; Inter
+- **Supply chain:** no runtime dependencies. The MCP transport is ~100 lines of JSON-RPC over stdio
+  (`src/jsonrpc.ts`: initialize, ping, tools/list, tools/call, notifications), tested against the official MCP SDK's
+  client, which is a pinned dev dependency only (`bun.lock` committed); base image by digest; Debian's Chromium pinned through snapshot.debian.org; Inter
   pinned by SHA-256; icons built into the image (no downloads while rendering).
 
 ## Fonts

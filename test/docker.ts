@@ -2,7 +2,7 @@
 // renders), isolation between projects and clients, no egress, read-only root, no network, stdout is JSON-RPC only,
 // a killed client is reaped, nothing written to the host, idle stop → nothing left. Needs Docker; run: scripts/test.sh
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -17,7 +17,7 @@ const NAME = containerName();
 let failed = 0;
 const ok = (cond: unknown, what: string) => { console.log(`${cond ? "ok  " : "FAIL"} ${what}`); if (!cond) failed++; };
 const refused = (f: () => unknown, re: RegExp) => { try { f(); return false; } catch (e) { return e instanceof MockupError && re.test(e.message); } };
-const snapshot = (dir: string) => readdirSync(dir, { recursive: true }).map(String).sort().map((f) => `${f} ${statSync(join(dir, f)).mtimeMs}`).join("\n");
+const snapshot = (dir: string) => readdirSync(dir, { recursive: true }).map(String).sort().map((f) => `${f} ${lstatSync(join(dir, f)).mtimeMs}`).join("\n");
 const sh = (cmd: string[]) => spawnSync(cmd[0], cmd.slice(1), { encoding: "utf8" });
 const exec = (...cmd: string[]) => docker(["exec", NAME, ...cmd]);
 const IDLE = 45;
@@ -82,7 +82,12 @@ const texts = (project: string, variant: string) => {
   const r = exec("ha-mockup", "render-json", "room", "--project", project, "--variants", variant, "--themes", "light", "--texts");
   return JSON.parse(r.out.split("\n").pop()!);
 };
+// the idle clock: a CLI render through the container counts as use, like an MCP call
+const lastUse = () => Date.parse(JSON.parse(exec("ha-mockup", "inside-status").out).lastUse);
+const use0 = lastUse();
+await Bun.sleep(1200);
 const [ja, jb] = [texts("alpha", "today"), texts("bravo", "today")];
+ok(lastUse() > use0, "a CLI render refreshes the idle clock");
 ok(/ALPHA-PRIVATE/.test(ja.texts[0]) && !/BRAVO/.test(ja.texts[0]) && /BRAVO-ROOM/.test(jb.texts[0]) && !/ALPHA/.test(jb.texts[0]), "each project's render holds only its own data (alpha's private fixture applies to alpha only)");
 const probe = texts("alpha", "probe");
 ok(/done=1/.test(probe.texts[0]) && !/=OPEN|=timeout/.test(probe.texts[0]), "fetch, img, WebSocket, WebRTC and file:// all fail in the container");
@@ -129,6 +134,21 @@ watching = false;
 await watcher;
 ok(!socketSeen, `no socket open inside the container at any point${socketSeen ? ": " + socketSeen.slice(0, 200) : ""}`);
 ok(snapshot(P) === before, "nothing written to the host projects");
+
+// config edits and new files in mock/ show up without `up` again (an editor-style save: write a copy, rename it over)
+const cfg = join(P, "alpha/mock/mockup.config.json"), added = join(P, "alpha/mock/variants/added.css");
+const original = readFileSync(cfg, "utf8");
+try {
+  writeFileSync(cfg + ".tmp", JSON.stringify({ ...JSON.parse(original), height: 520 }));
+  renameSync(cfg + ".tmp", cfg);
+  writeFileSync(added, "/* Added later */\nh2 { color: #c00; }\n");
+  const edited = JSON.parse(exec("ha-mockup", "render-json", "room", "--project", "alpha", "--variants", "today,added", "--themes", "light").out.split("\n").pop()!);
+  ok(edited.sheetSize?.height === 2 * (16 * 2 + 44 + 520) && edited.variants?.some((v: any) => v.name === "added"), "an edited config and a new variant are used without up again");
+} finally {
+  writeFileSync(cfg + ".tmp", original);
+  renameSync(cfg + ".tmp", cfg);
+  rmSync(added, { force: true });
+}
 
 // idle stop: the watchdog ends the container (--rm removes it)
 console.log(`     waiting for the idle stop (${IDLE} s)…`);
