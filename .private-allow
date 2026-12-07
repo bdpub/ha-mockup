@@ -1,0 +1,3 @@
+# Known-safe lines for the personal-data guard (scripts/check-private.sh): one case-insensitive regex per line.
+# The sandbox tests probe a generic LAN address (not the owner's network).
+192\.168\.1\.1([^0-9]|$)

@@ -3,6 +3,7 @@
 Mockups of Home Assistant custom cards: a card's real bundle, a fake `hass`, light/dark × design variants side by
 side, rendered by headless Chromium from memory. A CLI and a stdio MCP server; the default runtime is one locked-down
 container per user (`ha-mockup up`). Public repo: no personal data (names, places, readings) in code, tests or docs.
+Enforced by the personal-data guard: `.githooks/` pre-commit and pre-push (once per clone: `git config core.hooksPath .githooks`) and `scripts/check-private.sh --all` in the tests; the denylist lives only in the private home-assistant repo. Never commit or push with `--no-verify`.
 
 ## Design principles
 Shared by all of the owner's projects; one source, imported here:
