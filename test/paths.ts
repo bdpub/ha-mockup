@@ -78,8 +78,9 @@ ok(/^OK /.test(out(join(P, "alpha/mock/out"))), "--out mock/out is fine");
 }
 // the one dot-folder exception: Claude Code's worktrees at <repo>/.claude/worktrees/<name>, when git lists them
 {
-  const { makeWorktrees, cleanWorktrees, REPO } = await import("./wt");
+  const { makeWorktrees, cleanWorktrees } = await import("./wt");
   const w = makeWorktrees();
+  const REPO = w.repo;
   try {
     const J = JSON.stringify;
     ok(/^OK /.test(run(`return cfg.loadConfig(${J(w.x)})`, ROOT)), "a registered worktree at .claude/worktrees/x is accepted");

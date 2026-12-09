@@ -1,6 +1,7 @@
 // A test git repo with a Claude Code-style worktree at .claude/worktrees/x (a real, registered one), plus look-alikes
 // that must be refused: a plain folder at .claude/worktrees/y, .claude/projects/z, and .claude/worktrees/s, a symlink
-// to a registered worktree outside the allowed root. Built fresh under test/tmp-wt/ (git-ignored).
+// to a registered worktree outside the allowed root. Built fresh under test/tmp-wt/<pid>-<n>/ (git-ignored): a new
+// path every time, because Docker Desktop's file sharing can keep a stale view of a folder deleted and made again.
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,8 +9,7 @@ import { join } from "node:path";
 
 const ROOT = realpathSync(join(import.meta.dir, ".."));
 export const WT_BASE = join(ROOT, "test/tmp-wt");
-export const REPO = join(WT_BASE, "repo");
-let outside = "";
+let outside = "", n = 0, base = "";
 
 const git = (...args: string[]) => {
   const r = spawnSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "init.defaultBranch=main", ...args], { encoding: "utf8" });
@@ -18,6 +18,8 @@ const git = (...args: string[]) => {
 
 export function makeWorktrees() {
   cleanWorktrees();
+  base = join(WT_BASE, `${process.pid}-${++n}`);
+  const REPO = join(base, "repo");
   mkdirSync(REPO, { recursive: true });
   cpSync(join(ROOT, "test/projects/alpha/dist"), join(REPO, "dist"), { recursive: true });
   cpSync(join(ROOT, "test/projects/alpha/mock"), join(REPO, "mock"), { recursive: true, verbatimSymlinks: true });
@@ -32,10 +34,11 @@ export function makeWorktrees() {
   outside = realpathSync(mkdtempSync(join(tmpdir(), "ha-mockup-wt-")));
   git("-C", REPO, "worktree", "add", "-q", join(outside, "s"), "-b", "s");
   symlinkSync(join(outside, "s"), join(REPO, ".claude/worktrees/s"));
-  return { x: join(REPO, ".claude/worktrees/x"), y: join(REPO, ".claude/worktrees/y"), z: join(REPO, ".claude/projects/z"), s: join(REPO, ".claude/worktrees/s") };
+  return { repo: REPO, x: join(REPO, ".claude/worktrees/x"), y: join(REPO, ".claude/worktrees/y"), z: join(REPO, ".claude/projects/z"), s: join(REPO, ".claude/worktrees/s") };
 }
 
 export function cleanWorktrees() {
+  if (base) rmSync(base, { recursive: true, force: true });
   rmSync(WT_BASE, { recursive: true, force: true });
   if (outside) rmSync(outside, { recursive: true, force: true });
 }
