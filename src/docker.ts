@@ -209,7 +209,9 @@ export function mockContainers(name?: string, run?: string): string[] {
 export function startUp(plan: Plan): { name: string; image: string; mounts: Mount[] } {
   const image = imageId() ?? buildImage();
   removeLeftovers();
-  const r = docker([...plan.args, image]);
+  let r = docker([...plan.args, image]);
+  // Docker Desktop's file sharing can lag a moment behind a folder just created on the host: try again briefly
+  for (let i = 0; i < 10 && !r.ok && /bind source path does not exist/.test(r.err); i++) { Bun.sleepSync(300); r = docker([...plan.args, image]); }
   if (!r.ok) throw new MockupError(`docker run failed: ${r.err.split("\n").slice(-3).join(" ")}`);
   return { name: plan.name, image, mounts: plan.mounts };
 }
