@@ -1,14 +1,14 @@
 // A test git repo with a Claude Code-style worktree at .claude/worktrees/x (a real, registered one), plus look-alikes
 // that must be refused: a plain folder at .claude/worktrees/y, .claude/projects/z, and .claude/worktrees/s, a symlink
-// to a registered worktree outside the allowed root. Built fresh under test/tmp-wt/<pid>-<n>/ (git-ignored): a new
-// path every time, because Docker Desktop's file sharing can keep a stale view of a folder deleted and made again.
+// to a registered worktree outside the allowed root. Built fresh in test/tmp-wt-<pid>-<n>/ (git-ignored): a new name
+// every time, because Docker Desktop's file sharing keeps a stale view of a folder deleted and made again under the
+// same name ("bind source path does not exist" for anything below it), which made repeat runs fail.
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const ROOT = realpathSync(join(import.meta.dir, ".."));
-export const WT_BASE = join(ROOT, "test/tmp-wt");
 let outside = "", n = 0, base = "";
 
 const git = (...args: string[]) => {
@@ -18,7 +18,7 @@ const git = (...args: string[]) => {
 
 export function makeWorktrees() {
   cleanWorktrees();
-  base = join(WT_BASE, `${process.pid}-${++n}`);
+  base = join(ROOT, `test/tmp-wt-${process.pid}-${++n}`);
   const REPO = join(base, "repo");
   mkdirSync(REPO, { recursive: true });
   cpSync(join(ROOT, "test/projects/alpha/dist"), join(REPO, "dist"), { recursive: true });
@@ -39,6 +39,5 @@ export function makeWorktrees() {
 
 export function cleanWorktrees() {
   if (base) rmSync(base, { recursive: true, force: true });
-  rmSync(WT_BASE, { recursive: true, force: true });
   if (outside) rmSync(outside, { recursive: true, force: true });
 }
