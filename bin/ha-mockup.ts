@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
-// ha-mockup: mockups of Home Assistant custom cards. Host commands (up, down, status, render, list, mcp, fetch-icons)
-// and the container's own (watchdog, inside-status, render-json). README "Usage".
+// ha-mockup: mockups of Home Assistant custom cards. Host commands (mock, up, down, status, render, list, mcp,
+// fetch-icons) and the container's own (watchdog, inside-status, render-json, render-batch). README "Usage".
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { type Config, CONFIG_NAME, allowedRoots, checkOut, configIn, loadConfig, safeName, writableUnder, tmpRoot } from "../src/config";
@@ -9,7 +9,14 @@ import { STATE, sockets, stateDir, teardown, verify } from "../src/procs";
 
 const USAGE = `ha-mockup — side-by-side mockups of a Home Assistant custom card (light/dark × design variants)
 
-Container (default; one per user, locked down, no network, no port):
+One command (nothing to start or stop first; nothing left running after):
+  ha-mockup mock <scenario>[:variant,…] … [--all] [--project PATH] [--fixtures DIR] [render options]
+                                  one sheet per scenario, rendered in a one-shot container (locked down like the one
+                                  below) with one Chromium for all of them; it exits when done and the run checks that
+                                  it is gone. --local: this machine's Chrome instead. --all: every scenario.
+                                  --build runs the config's "build" command on the host first.
+
+Long-lived container (for the MCP server; one per user, locked down, no network, no port):
   ha-mockup up --project PATH [--name NAME] [--fixtures DIR] [--out DIR] [--project NAME=PATH …]
                                   start it with these projects mounted read-only (replaces a running one)
        options: --idle SECONDS (default 7200) --max SECONDS (default 43200) --rebuild --dry-run (print the mounts only)
@@ -136,6 +143,124 @@ async function renderJson(argv: string[]) {
   }
 }
 
+/** Inside the one-shot container of `mock`: render the batch, one JSON line per scenario (PNGs as base64), then a last line with the checks. */
+async function renderBatchJson(argv: string[]) {
+  const { checkBatch, renderBatch } = await import("../src/batch");
+  const { projectsFromEnv } = await import("../src/mcp");
+  const { ps } = await import("../src/procs");
+  const line = (x: object) => process.stdout.write(JSON.stringify(x) + "\n");
+  const browser = warmBrowser();
+  const stop = (why: string) => { browser.killNow(); line({ error: why }); process.exit(1); };
+  // the host went away (stdin closed), or the hard limit: stop at once
+  process.stdin.on("data", () => {});
+  process.stdin.on("end", () => stop("stdin closed"));
+  setTimeout(() => stop("time limit reached"), Number(process.env.HA_MOCKUP_MAX_S || 600) * 1000).unref();
+  for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, () => stop(s));
+  try {
+    const [p] = projectsFromEnv();
+    if (!p) throw new MockupError("no project");
+    const b = { ...checkBatch(JSON.parse(argv[0] ?? "null")), fixtures: p.fixtures };
+    const c = loadConfig(p.config);
+    await renderBatch(c, b, browser.get, (r) => {
+      if (r.error !== undefined) return void line({ scenario: r.job.scenario, error: r.error });
+      const x = r.result;
+      line({ scenario: r.job.scenario, asked: r.job.variants ?? ["today"], ...x, sheet: x.sheet.toString("base64"), cells: x.cells.map((y) => ({ ...y, png: y.png.toString("base64") })) });
+    });
+    await browser.close();
+    line({ done: true, sockets: sockets().count, chromes: ps().filter((q) => /chrom/i.test(q.command)).length });
+  } catch (e) {
+    line({ error: e instanceof MockupError ? e.message : String(e) });
+    process.exitCode = 1;
+  } finally {
+    await browser.close();
+    process.exit();
+  }
+}
+
+/** `ha-mockup mock`: one command, several scenarios, one Chromium; a one-shot container by default, or --local. */
+async function mock(argv: string[]) {
+  const { parseJobs } = await import("../src/batch");
+  const { o, pos } = parse(argv, ["local", "cells", "build", "all"], ["project", "variants", "themes", "height", "out", "timeout", "fixtures"]);
+  const t0 = performance.now();
+  const c = loadConfig(o.project as string | undefined);
+  const fixtures = (o.fixtures as string | undefined) ?? c.fixtures;
+  if (o.all && pos.length) die("mock: name scenarios or pass --all, not both");
+  const variants = csv(o.variants);
+  const jobs = parseJobs(o.all ? list(c, fixtures).scenarios.map((s) => s.name) : pos, variants);
+  const batch = { jobs, themes: csv(o.themes), cells: !!o.cells, height: o.height ? Number(o.height) : undefined, timeoutS: o.timeout ? Number(o.timeout) : undefined };
+  if (o.build) {
+    if (!c.build) die(`no "build" command in ${c.file}`);
+    const b = Bun.spawnSync(["sh", "-c", c.build], { cwd: c.root, stdout: "inherit", stderr: "inherit" });
+    if (b.exitCode !== 0) die("build failed", 1);
+  }
+  const out = checkOut(writableUnder(checkOut(resolve((o.out as string | undefined) ?? c.out), c), [...allowedRoots(), tmpRoot()], "output folder"), c);
+  let failed = 0;
+  const wrote = (scenario: string, asked: string[] | undefined, r: RenderResult) => {
+    const files = writeOut(r, out, scenario, asked ?? ["today"]);
+    const notes = [...r.notes, ...(r.blocked ? [`blocked ${r.blocked} request(s)`] : [])];
+    console.log(`${scenario.padEnd(24)} ${sec(r.ms.total).padStart(7)}  ${files[0]}${files.length > 1 ? ` (+${files.length - 1} cells)` : ""}${notes.length ? "\n" + notes.map((n) => `  note: ${n}`).join("\n") : ""}`);
+  };
+  const failure = (scenario: string, error: string) => { failed++; console.log(`${scenario.padEnd(24)}  FAILED: ${error}`); };
+
+  if (o.local) {
+    const { renderBatch } = await import("../src/batch");
+    const browser = warmBrowser();
+    const stop = () => { browser.killNow(); console.error("\ninterrupted: Chrome stopped"); process.exit(130); };
+    for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, stop);
+    try {
+      await renderBatch(c, { ...batch, fixtures: fixtures ? resolve(fixtures) : undefined }, browser.get, (r) => (r.error !== undefined ? failure(r.job.scenario, r.error) : wrote(r.job.scenario, r.job.variants, r.result)));
+    } finally {
+      await browser.close();
+    }
+    const v = verify();
+    for (const l of v.lines) console.log(l);
+    console.log(`total    ${sec(performance.now() - t0)} for ${jobs.length} scenario(s), this machine's Chrome`);
+    process.exit(failed || !v.ok ? 1 : 0);
+  }
+
+  const d = await import("../src/docker");
+  const maxS = Math.min(1800, jobs.length * Math.min(120, Math.max(5, batch.timeoutS ?? 60)) + 60);
+  const plan = d.planMock({ name: "project", path: c.file, fixtures }, batch, maxS);
+  const image = d.imageId() ?? (console.error("building the image (once per version of ha-mockup)…"), d.buildImage());
+  const child = d.spawnMock(plan, image);
+  // Ctrl-C, or the terminal closing: remove the container at once (it would also stop on its own when its stdin closes)
+  const kill = (sig: string) => { d.docker(["rm", "-f", plan.name]); console.error(`\n${sig}: container ${plan.name} removed`); process.exit(130); };
+  for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, () => kill(s));
+  let last: any, buf = "";
+  const handle = (l: string) => {
+    if (!l.trim()) return;
+    let j: any;
+    try { j = JSON.parse(l); } catch { return failure("?", "unreadable output from the container"); }
+    if (j.done || (j.error && !j.scenario)) { last = j; return; }
+    if (j.error) return failure(j.scenario, j.error);
+    wrote(j.scenario, j.asked, { ...j, sheet: Buffer.from(j.sheet, "base64"), cells: j.cells.map((x: any) => ({ ...x, png: Buffer.from(x.png, "base64") })) });
+  };
+  const dec = new TextDecoder();
+  for await (const chunk of child.stdout) {
+    buf += dec.decode(chunk, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) { handle(buf.slice(0, i)); buf = buf.slice(i + 1); }
+  }
+  handle(buf);
+  child.stdin.end();
+  const code = await child.exited;
+  const err = (await new Response(child.stderr).text()).trim();
+  // teardown, verified: the container is gone (docker run --rm returns after removing it), nothing inside had a socket
+  // open, no Chromium was left in it, and nothing of ha-mockup listens on this machine
+  const left = d.mockContainers(plan.name);
+  if (left.length) d.docker(["rm", "-f", plan.name]);
+  const checks = [
+    left.length ? `NOT CLEAN: container ${plan.name} was still there (now removed)` : `verified: container ${plan.name} is gone`,
+    last?.done ? (last.sockets === 0 ? "verified: no network socket was open in the container" : `NOT CLEAN: ${last.sockets} socket(s) open in the container`) : `FAILED: ${last?.error ?? (err.split("\n").slice(-3).join(" ") || `docker exited with ${code}`)}`,
+    ...(last?.done ? [last.chromes === 0 ? "verified: no Chromium left in the container when it stopped" : `NOT CLEAN: ${last.chromes} Chromium process(es) left`] : []),
+  ];
+  const v = verify();
+  for (const l of [...checks, ...v.lines]) console.log(l);
+  console.log(`total    ${sec(performance.now() - t0)} for ${jobs.length} scenario(s), one-shot container`);
+  const clean = !left.length && last?.done && last.sockets === 0 && last.chromes === 0 && v.ok;
+  process.exit(failed || !clean ? 1 : 0);
+}
+
 async function renderDocker(argv: string[]) {
   const { docker, execArgs, running } = await import("../src/docker");
   const { pos, o } = parse(argv, ["cells", "texts"], ["project", "variants", "themes", "height", "out", "timeout"]);
@@ -196,6 +321,8 @@ async function main() {
     case "watchdog": return watchdog();
     case "inside-status": return insideStatus();
     case "render-json": return renderJson(rest);
+    case "render-batch": return inContainer ? renderBatchJson(rest) : die("render-batch runs in the container; use: ha-mockup mock");
+    case "mock": return mock(rest);
     case "mcp": {
       const { serve, projectsFromEnv } = await import("../src/mcp");
       if (inContainer) return serve(projectsFromEnv());

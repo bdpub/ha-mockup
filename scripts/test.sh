@@ -1,5 +1,6 @@
 #!/bin/bash
-# All of ha-mockup's tests: the path guard, static checks, local mode (this Mac's Chrome, if present), then the container end to end.
+# All of ha-mockup's tests: the path guard, static checks, local mode (this Mac's Chrome, if present), the container
+# end to end, then `ha-mockup mock` (one-shot containers) end to end.
 #   scripts/test.sh             everything
 #   scripts/test.sh --no-local  skip local mode (no Chrome on this machine)
 set -eu
@@ -11,3 +12,4 @@ bun test/static.ts
 bun test/paths.ts
 if [ "${1:-}" != "--no-local" ]; then bun test/local.ts; fi
 bun test/docker.ts
+if [ "${1:-}" != "--no-local" ]; then bun test/mock.ts; else bun test/mock.ts --no-local; fi

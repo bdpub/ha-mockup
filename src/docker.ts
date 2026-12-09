@@ -2,7 +2,8 @@
 // it (`down`), show it (`status`). Every docker call is an argv array (no shell); mounts are read-only bind mounts of
 // only what a render needs, at the same absolute paths, so project paths read the same inside and out.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { MockupError } from "./chrome";
@@ -10,12 +11,34 @@ import { type Config, CONFIG_NAME, allowedRoots, checkOut, configIn, loadConfig,
 
 const HERE = resolve(dirname(import.meta.path), "..");
 export const VERSION = (await Bun.file(join(HERE, "package.json")).json()).version as string;
-export const IMAGE = `ha-mockup:${VERSION}`;
-export const containerName = () => `ha-mockup-${userInfo().username.toLowerCase().replace(/[^a-z0-9_.-]/g, "-")}`;
+/**
+ * The image tag: the version plus a hash of everything the image is built from, so a checkout always runs its own
+ * code and two checkouts (a branch, an installed copy) never overwrite each other's image.
+ */
+export const IMAGE = (() => {
+  const h = createHash("sha256");
+  const walk = (rel: string) => {
+    const p = join(HERE, rel);
+    if (!existsSync(p)) return;
+    if (statSync(p).isDirectory()) { for (const f of readdirSync(p).sort()) walk(join(rel, f)); return; }
+    h.update(rel + "\0").update(readFileSync(p)).update("\0");
+  };
+  for (const x of ["package.json", "bin", "src", "harness", "icons", "docker"]) walk(x);
+  return `ha-mockup:${VERSION}-${h.digest("hex").slice(0, 12)}`;
+})();
+const userPart = () => userInfo().username.toLowerCase().replace(/[^a-z0-9_.-]/g, "-");
+/** The `up` container: one per user, or HA_MOCKUP_CONTAINER (tests, or a second session that wants its own). */
+export const containerName = () => {
+  const n = process.env.HA_MOCKUP_CONTAINER;
+  if (n && !/^ha-mockup-[a-z0-9][a-z0-9_.-]{0,50}$/.test(n)) throw new MockupError("HA_MOCKUP_CONTAINER must look like ha-mockup-<name> ([a-z0-9_.-])");
+  return n || `ha-mockup-${userPart()}`;
+};
 const LABEL = "ha-mockup";
+const MOCK_LABEL = "ha-mockup.mock"; // the one-shot containers of `ha-mockup mock`: never touched by up/down
 
+const dockerEnv = () => ({ PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: homedir(), DOCKER_CONFIG: process.env.DOCKER_CONFIG ?? join(homedir(), ".docker") });
 export function docker(args: string[], opts: { input?: string; inherit?: boolean } = {}) {
-  const r = spawnSync("docker", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, input: opts.input, stdio: opts.inherit ? "inherit" : "pipe", env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: homedir(), DOCKER_CONFIG: process.env.DOCKER_CONFIG ?? join(homedir(), ".docker") } });
+  const r = spawnSync("docker", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, input: opts.input, stdio: opts.inherit ? "inherit" : "pipe", env: dockerEnv() });
   if (r.error) throw new MockupError((r.error as NodeJS.ErrnoException).code === "ENOENT" ? "docker is not available" : `docker failed: ${(r.error as NodeJS.ErrnoException).code}`);
   return { ok: r.status === 0, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() };
 }
@@ -79,9 +102,12 @@ export function running(): { running: boolean; started?: string; id?: string } {
   return { running: run === "true", started, id };
 }
 
-/** Remove any container of ours (by label), running or not: leftovers of a crash, or the previous `up`. */
+/**
+ * Remove our `up` container, running or not: leftovers of a crash, or the previous `up`. Only the one with this name
+ * (and our label): another session's container, or a `mock` run in progress, is never touched.
+ */
 export function removeLeftovers(): string[] {
-  const r = docker(["ps", "-a", "--filter", `label=${LABEL}`, "--format", "{{.ID}} {{.Names}}"]);
+  const r = docker(["ps", "-a", "--filter", `label=${LABEL}`, "--filter", `name=^/${containerName()}$`, "--format", "{{.ID}} {{.Names}}"]);
   const found = r.out.split("\n").filter(Boolean);
   for (const l of found) docker(["rm", "-f", l.split(" ")[0]]);
   return found.map((l) => l.split(" ")[1]);
@@ -104,18 +130,56 @@ export function planUp(projects: UpProject[], opts: { idleS: number; maxS: numbe
   const mounts = [...new Map(all.map((m) => [m.src, m])).values()];
   const name = containerName();
   const args = [
-    "run", "-d", "--rm", "--name", name, "--init",
+    "run", "-d", "--rm", "--name", name,
     "--label", LABEL, "--label", `${LABEL}.started=${new Date().toISOString()}`, "--label", `${LABEL}.projects=${[...names].join(" ")}`,
-    "--network", "none", "--read-only",
+    ...lockdown(mounts, entries),
+    "-e", `HA_MOCKUP_IDLE_S=${opts.idleS}`, "-e", `HA_MOCKUP_MAX_S=${opts.maxS}`,
+  ];
+  return { name, mounts, args };
+}
+
+/** The isolation every container of ours runs with (README "Security"), its projects and its read-only mounts. */
+function lockdown(mounts: Mount[], entries: object[]): string[] {
+  return [
+    "--init", "--network", "none", "--read-only",
     "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=768m,mode=1777", "--shm-size", "256m",
     "--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
     "--pids-limit", "512", "--memory", "3g", "--cpus", "2",
     "-e", `HA_MOCKUP_PROJECTS=${JSON.stringify(entries)}`,
     "-e", `HA_MOCKUP_ALLOWED_ROOTS=${mounts.map((m) => m.src).join(":")}`,
-    "-e", `HA_MOCKUP_IDLE_S=${opts.idleS}`, "-e", `HA_MOCKUP_MAX_S=${opts.maxS}`,
     ...mounts.flatMap((m) => ["--mount", `type=bind,src=${m.src},dst=${m.src}${m.readonly ? ",readonly" : ""}`]),
   ];
-  return { name, mounts, args };
+}
+
+export interface MockPlan { name: string; mounts: Mount[]; args: string[]; cmd: string[] }
+/**
+ * `ha-mockup mock`: a one-shot container for one batch of renders. Same isolation as `up`, every mount read-only (no
+ * output folder: the PNGs come back on stdout), a name of its own (never the `up` container's or another run's), and
+ * `--rm -i`: it exits when the batch is done, when its stdin closes (the host process went away) or at `maxS`.
+ */
+export function planMock(p: UpProject, batch: object, maxS: number): MockPlan {
+  if (p.out) throw new MockupError("mock: the output folder stays on the host");
+  const { mounts, entry } = mountsFor(p);
+  const name = `ha-mockup-${userPart()}-mock-${randomBytes(4).toString("hex")}`;
+  const args = [
+    "run", "--rm", "-i", "--name", name, "--label", `${MOCK_LABEL}=${new Date().toISOString()}`,
+    ...lockdown(mounts, [entry]),
+    "-e", `HA_MOCKUP_MAX_S=${maxS}`,
+    "--entrypoint", "/usr/local/bin/ha-mockup",
+  ];
+  return { name, mounts, args, cmd: ["render-batch", JSON.stringify(batch)] };
+}
+
+/** Start a planned mock container: `docker run` attached, stdout a stream of JSON lines. */
+export function spawnMock(plan: MockPlan, image: string) {
+  return Bun.spawn(["docker", ...plan.args, image, ...plan.cmd], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: dockerEnv() });
+}
+
+/** Containers of `mock` runs still present (any state); `name` narrows to one. */
+export function mockContainers(name?: string): string[] {
+  const r = docker(["ps", "-a", "--filter", `label=${MOCK_LABEL}`, ...(name ? ["--filter", `name=^/${name}$`] : []), "--format", "{{.Names}}"]);
+  if (!r.ok) throw new MockupError(`docker ps failed: ${r.err.slice(0, 200)}`);
+  return r.out.split("\n").filter(Boolean);
 }
 
 /** Start the planned container (replacing any of ours), by image ID. */

@@ -14,6 +14,30 @@ memory; nothing is written to disk but Chromium's own throwaway profile on a tmp
 ```sh
 bun add -d github:bdpub/ha-mockup#v0.1.3-beta.1      # in your card's repo (or use a checkout: bun /path/to/ha-mockup/bin/ha-mockup.ts)
 # write mock/mockup.config.json, mock/scenarios/<name>.json, mock/variants/<name>.css (below)
+bunx ha-mockup mock home details:today,compact   # → mock/out/home.png, mock/out/details-today-compact.png; nothing left running
+```
+
+`mock` is the one command for a round of mockups: no `up` first, no `down` after. It starts a one-shot container
+(the same isolation as below), renders every scenario named with one Chromium (a fresh browser context each), writes
+one sheet per scenario (light and dark × the variants), then the container exits and the run checks that it is gone,
+that nothing inside had a network socket open and that nothing of ha-mockup listens on this machine:
+
+```sh
+bunx ha-mockup mock home activity:today,quiet-routine --variants today,compact --cells   # name:variants overrides --variants
+bunx ha-mockup mock --all --build                     # every scenario; build the card on the host first
+bunx ha-mockup mock home --fixtures ../private/mock   # private scenarios (data only), passed by path
+bunx ha-mockup mock home --local                      # this machine's Chrome (sandbox on), no container
+```
+
+Six scenarios take about 17 s from start to teardown (about 2 s each after the first; the first ~4 s includes
+starting Chromium); one scenario with two variants about 6 s. Ctrl-C removes the container at once; if the run is
+killed outright, the container sees its stdin close and stops by itself (and at a time limit in any case). A failed
+scenario is reported and the others still render (exit 1). Each run's container has a name of its own
+(`ha-mockup-<user>-mock-<id>`): runs from several sessions don't collide, and `up`/`down` never touch them.
+
+For the MCP server, or many renders in one long session, keep a container running instead:
+
+```sh
 bunx ha-mockup up --project .                 # start the container with this project mounted read-only
 bunx ha-mockup render home --variants today,compact      # → mock/out/home-today-compact.png
 bunx ha-mockup render home --local            # the same with this machine's Chrome (sandbox on), no container
@@ -133,6 +157,10 @@ project's files; treat it as data.
   part, `<name>` is a plain name, nothing along the way is a symlink, and `git worktree list` names it; below it the
   normal rules apply again (any other `.claude/…` path stays refused). No
   Docker socket inside; no host environment passed.
+- **Containers:** the `up` container is `ha-mockup-<user>` (or `HA_MOCKUP_CONTAINER=ha-mockup-<name>`, e.g. a second
+  session's own); `up` and `down` remove only that one, never another session's or a `mock` run. The image is tagged
+  with the version and a hash of what it is built from, so a checkout always runs its own code and two checkouts
+  never overwrite each other's image.
 - **Chromium:** every request is answered from memory on one origin (`https://mockup.invalid`) or failed, through
   `Fetch` interception on every target (auto-attach covers iframes, popups and workers); a dead proxy, a resolver
   that resolves nothing and WebRTC limits are a second wall. Each render gets a fresh browser context, disposed
@@ -141,7 +169,8 @@ project's files; treat it as data.
   (`--local`) the sandbox stays on.
 - **Disk:** pages, bundle, data and screenshots stay in memory. On disk: Chromium's profile (0700, tmp, removed after
   use), a small PID file, and the PNGs you ask for.
-- **Lifetime:** an MCP process exits when its stdin closes; the container's main process reaps what a killed client
+- **Lifetime:** a `mock` run's container exits when the batch is done, when its stdin closes (the host process is
+  gone) or at a time limit, and is removed (`--rm`); the run then checks it is gone. An MCP process exits when its stdin closes; the container's main process reaps what a killed client
   left, and stops the container after 2 h idle (12 h at most). Every render counts as use, from MCP or the CLI. Locally, every render ends with a ps/lsof check, and
   `ha-mockup teardown` kills anything a crashed run left.
 - **Supply chain:** no runtime dependencies. The MCP transport is ~100 lines of JSON-RPC over stdio
@@ -158,9 +187,12 @@ on a Mac renders with the real system font.
 ## Tests
 
 `scripts/test.sh`: static checks (no server code, no stdout writes), local mode (sizes, no egress, fresh state per
-render, path checks, fixtures scripts ignored, nothing left), and the container end to end (launcher refusals, two
+render, path checks, fixtures scripts ignored, nothing left), the container end to end (launcher refusals, two
 MCP clients at once, no socket during renders, isolation between projects and clients, no egress, read-only root,
-stdout is JSON-RPC only, a killed client is reaped, idle stop leaves nothing).
+stdout is JSON-RPC only, a killed client is reaped, idle stop leaves nothing, another session's container left
+alone), and `mock` end to end (sheets and cells, per-scenario variants, `--all`, a failed scenario, refusals before
+anything starts, Ctrl-C and a killed run leave no container or process, `down` leaves a run alone, no new listening
+port, nothing written into the project, `--local`). The tests use container names of their own.
 
 ## License
 

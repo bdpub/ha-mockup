@@ -13,6 +13,8 @@ import { MockupError } from "../src/chrome";
 const ROOT = join(import.meta.dir, "..");
 const P = join(ROOT, "test/projects");
 process.env.HA_MOCKUP_ALLOWED_ROOTS = ROOT;
+// a container of the tests' own: up and down never touch the user's (or another session's) container
+process.env.HA_MOCKUP_CONTAINER = `ha-mockup-test-${process.pid}`;
 const NAME = containerName();
 let failed = 0;
 const ok = (cond: unknown, what: string) => { console.log(`${cond ? "ok  " : "FAIL"} ${what}`); if (!cond) failed++; };
@@ -23,8 +25,12 @@ const exec = (...cmd: string[]) => docker(["exec", NAME, ...cmd]);
 const IDLE = 45;
 
 const t0 = performance.now();
-buildImage();
+const image = buildImage();
 console.log(`     image ready in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+
+// another session's container (our label, another name) survives this one's up
+const OTHER = `${NAME}-other`;
+docker(["run", "-d", "--rm", "--name", OTHER, "--label", "ha-mockup", "--network", "none", "--entrypoint", "sleep", image, "300"]);
 
 // launcher refusals (required test 3)
 ok(refused(() => up([{ name: "home", path: homedir() }], { idleS: IDLE, maxS: 600 }), /outside the allowed|refusing/), "up refuses $HOME");
@@ -38,6 +44,7 @@ const { makeWorktrees, cleanWorktrees } = await import("./wt");
 const wt = makeWorktrees();
 up([{ name: "alpha", path: join(P, "alpha"), fixtures: join(P, "alpha-private") }, { name: "bravo", path: join(P, "bravo") }, { name: "wt", path: wt.x }], { idleS: IDLE, maxS: 600 });
 console.log(`     up in ${((performance.now() - t1) / 1000).toFixed(1)} s`);
+ok(docker(["inspect", OTHER]).ok, "up leaves a container of ours with another name alone");
 const st = status();
 ok(st.running && st.network === "none" && st.publishedPorts === 0, "status: running, network none, no published port");
 const insp = JSON.parse(docker(["inspect", NAME]).out)[0];
@@ -154,10 +161,12 @@ try {
   rmSync(added, { force: true });
 }
 
+docker(["rm", "-f", OTHER]);
+
 // idle stop: the watchdog ends the container (--rm removes it)
 console.log(`     waiting for the idle stop (${IDLE} s)…`);
 let gone = false;
-for (let i = 0; i < (IDLE + 60) * 2 && !gone; i++) { await Bun.sleep(500); gone = !docker(["ps", "-a", "--filter", "label=ha-mockup", "-q"]).out; }
+for (let i = 0; i < (IDLE + 60) * 2 && !gone; i++) { await Bun.sleep(500); gone = !docker(["ps", "-a", "--filter", "label=ha-mockup", "--filter", `name=^/${NAME}$`, "-q"]).out; }
 ok(gone, "after the idle time the container is gone");
 ok(!sh(["ps", "-axo", "command"]).stdout.split("\n").some((l) => /docker exec .*ha-mockup|chrom.*mockup\.invalid/.test(l)), "no host process of ha-mockup left");
 ok(!/chrom|bun/i.test(sh(["sh", "-c", "lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null"]).stdout), "no host listener from Chrome or Bun");
