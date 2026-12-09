@@ -3,10 +3,11 @@
 // only what a render needs, at the same absolute paths, so project paths read the same inside and out.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { MockupError } from "./chrome";
+import { stateDir } from "./procs";
 import { type Config, CONFIG_NAME, allowedRoots, checkOut, configIn, loadConfig, realUnder, within, writableUnder } from "./config";
 
 const HERE = resolve(dirname(import.meta.path), "..");
@@ -47,7 +48,26 @@ export function docker(args: string[], opts: { input?: string; inherit?: boolean
 export function buildImage(quiet = true): string {
   const r = docker(["build", ...(quiet ? ["-q"] : []), "-t", IMAGE, "-f", join(HERE, "docker", "Dockerfile"), HERE], { inherit: !quiet });
   if (!r.ok && quiet) throw new MockupError(`image build failed:\n${r.err.split("\n").slice(-20).join("\n")}`);
+  pruneOwnImages();
   return imageId()!;
+}
+
+/**
+ * Each code change builds a new tag (~1.5 GB): remove the older ones that this checkout built (recorded per checkout
+ * in the state folder), never an image built by another checkout or an installed copy. An image still used by a
+ * container stays (no force) and is tried again next time.
+ */
+export function pruneOwnImages(): string[] {
+  const list = join(stateDir(), `images-${createHash("sha256").update(HERE).digest("hex").slice(0, 12)}`);
+  const built = existsSync(list) ? readFileSync(list, "utf8").split("\n").filter((t) => /^ha-mockup:[0-9A-Za-z.+-]+-[0-9a-f]{12}$/.test(t)) : [];
+  const removed: string[] = [], kept: string[] = [];
+  for (const t of new Set(built)) {
+    if (t === IMAGE) continue;
+    const gone = docker(["rmi", t]);
+    if (gone.ok || /No such image/i.test(gone.err)) removed.push(t); else kept.push(t);
+  }
+  writeFileSync(list, [...kept, IMAGE].join("\n") + "\n", { mode: 0o600 });
+  return removed;
 }
 export function imageId(): string | undefined {
   const r = docker(["image", "inspect", "--format", "{{.Id}}", IMAGE]);
@@ -161,8 +181,11 @@ export function planMock(p: UpProject, batch: object, maxS: number): MockPlan {
   if (p.out) throw new MockupError("mock: the output folder stays on the host");
   const { mounts, entry } = mountsFor(p);
   const name = `ha-mockup-${userPart()}-mock-${randomBytes(4).toString("hex")}`;
+  // HA_MOCKUP_RUN_ID: a caller's own tag for its runs (the tests find their containers by it, never someone else's)
+  const run = process.env.HA_MOCKUP_RUN_ID;
+  if (run && !/^[a-z0-9][a-z0-9-]{0,39}$/.test(run)) throw new MockupError("HA_MOCKUP_RUN_ID must be [a-z0-9-], at most 40");
   const args = [
-    "run", "--rm", "-i", "--name", name, "--label", `${MOCK_LABEL}=${new Date().toISOString()}`,
+    "run", "--rm", "-i", "--name", name, "--label", `${MOCK_LABEL}=${new Date().toISOString()}`, ...(run ? ["--label", `${MOCK_LABEL}.run=${run}`] : []),
     ...lockdown(mounts, [entry]),
     "-e", `HA_MOCKUP_MAX_S=${maxS}`,
     "--entrypoint", "/usr/local/bin/ha-mockup",
@@ -175,9 +198,9 @@ export function spawnMock(plan: MockPlan, image: string) {
   return Bun.spawn(["docker", ...plan.args, image, ...plan.cmd], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: dockerEnv() });
 }
 
-/** Containers of `mock` runs still present (any state); `name` narrows to one. */
-export function mockContainers(name?: string): string[] {
-  const r = docker(["ps", "-a", "--filter", `label=${MOCK_LABEL}`, ...(name ? ["--filter", `name=^/${name}$`] : []), "--format", "{{.Names}}"]);
+/** Containers of `mock` runs still present (any state); `name` narrows to one, `run` to those of one HA_MOCKUP_RUN_ID. */
+export function mockContainers(name?: string, run?: string): string[] {
+  const r = docker(["ps", "-a", "--filter", `label=${MOCK_LABEL}`, ...(name ? ["--filter", `name=^/${name}$`] : []), ...(run ? ["--filter", `label=${MOCK_LABEL}.run=${run}`] : []), "--format", "{{.Names}}"]);
   if (!r.ok) throw new MockupError(`docker ps failed: ${r.err.slice(0, 200)}`);
   return r.out.split("\n").filter(Boolean);
 }

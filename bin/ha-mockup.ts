@@ -223,6 +223,7 @@ async function mock(argv: string[]) {
   const plan = d.planMock({ name: "project", path: c.file, fixtures }, batch, maxS);
   const image = d.imageId() ?? (console.error("building the image (once per version of ha-mockup)…"), d.buildImage());
   const child = d.spawnMock(plan, image);
+  console.error(`container ${plan.name} (one-shot)`);
   // Ctrl-C, or the terminal closing: remove the container at once (it would also stop on its own when its stdin closes)
   const kill = (sig: string) => { d.docker(["rm", "-f", plan.name]); console.error(`\n${sig}: container ${plan.name} removed`); process.exit(130); };
   for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, () => kill(s));

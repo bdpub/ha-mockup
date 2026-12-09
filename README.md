@@ -24,7 +24,7 @@ that nothing inside had a network socket open and that nothing of ha-mockup list
 
 ```sh
 bunx ha-mockup mock home activity:today,quiet-routine --variants today,compact --cells   # name:variants overrides --variants
-bunx ha-mockup mock --all --build                     # every scenario; build the card on the host first
+bunx ha-mockup mock --all --build                     # every scenario; build the card first (the config's "build" command, run on the host, outside the container's isolation)
 bunx ha-mockup mock home --fixtures ../private/mock   # private scenarios (data only), passed by path
 bunx ha-mockup mock home --local                      # this machine's Chrome (sandbox on), no container
 ```
@@ -160,7 +160,8 @@ project's files; treat it as data.
 - **Containers:** the `up` container is `ha-mockup-<user>` (or `HA_MOCKUP_CONTAINER=ha-mockup-<name>`, e.g. a second
   session's own); `up` and `down` remove only that one, never another session's or a `mock` run. The image is tagged
   with the version and a hash of what it is built from, so a checkout always runs its own code and two checkouts
-  never overwrite each other's image.
+  never overwrite each other's image. Building a new one removes the older tags that the same checkout built (never
+  another checkout's or an installed copy's, nor one a container still uses).
 - **Chromium:** every request is answered from memory on one origin (`https://mockup.invalid`) or failed, through
   `Fetch` interception on every target (auto-attach covers iframes, popups and workers); a dead proxy, a resolver
   that resolves nothing and WebRTC limits are a second wall. Each render gets a fresh browser context, disposed

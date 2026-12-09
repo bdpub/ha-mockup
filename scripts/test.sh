@@ -4,6 +4,7 @@
 #   scripts/test.sh             everything
 #   scripts/test.sh --no-local  skip local mode (no Chrome on this machine)
 set -eu
+trap 'code=$?; [ $code -eq 0 ] && echo "ALL PASSED" || echo "FAILED (exit $code; see above)"' EXIT
 cd "$(dirname "$0")/.."
 bun install --frozen-lockfile >/dev/null
 scripts/check-paths.sh

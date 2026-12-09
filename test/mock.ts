@@ -21,23 +21,45 @@ let failed = 0;
 const ok = (cond: unknown, what: string) => { console.log(`${cond ? "ok  " : "FAIL"} ${what}`); if (!cond) failed++; };
 const refused = (f: () => unknown, re: RegExp) => { try { f(); return false; } catch (e) { return e instanceof MockupError && re.test(e.message); } };
 const snapshot = (dir: string) => readdirSync(dir, { recursive: true }).map(String).sort().map((f) => `${f} ${lstatSync(join(dir, f)).mtimeMs}`).join("\n");
-const runs = () => docker(["ps", "-a", "--filter", "label=ha-mockup.mock", "--format", "{{.Names}}"]).out.split("\n").filter(Boolean);
-const mine = (before: string[]) => runs().filter((n) => !before.includes(n)); // another session's runs are not ours to judge
-const cli = (args: string[]) => {
+// Every run of these tests carries its own HA_MOCKUP_RUN_ID (a label on its container): each check looks only at
+// that run's container and that run's own process tree, so another session's runs, in parallel, are never counted.
+let seq = 0;
+const runs = (id: string) => docker(["ps", "-a", "--filter", `label=ha-mockup.mock.run=${id}`, "--format", "{{.Names}}"]).out.split("\n").filter(Boolean);
+const ids: string[] = [];
+const seen = new Map<number, string>(); // every process of our runs' trees (pid → command), sampled while they ran
+const heard: string[] = []; // any of them found listening on a TCP port
+const procs = () => spawnSync("ps", ["-A", "-ww", "-o", "pid=,ppid=,command="], { encoding: "utf8" }).stdout.split("\n")
+  .map((l) => /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(l)).filter((m) => !!m).map((m) => ({ pid: Number(m![1]), ppid: Number(m![2]), command: m![3] }));
+const tree = (root: number) => {
+  const all = procs();
+  const out: typeof all = [];
+  for (let q = [root]; q.length;) { const p = q.pop()!; out.push(...all.filter((x) => x.pid === p)); q.push(...all.filter((x) => x.ppid === p).map((x) => x.pid)); }
+  return out;
+};
+const listening = (pids: number[]) => pids.length ? spawnSync("lsof", ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", pids.join(",")], { encoding: "utf8" }).stdout.trim() : "";
+/** Start `ha-mockup <args>` as a run of its own; while it runs, record its process tree and check that tree never listens. */
+function start(args: string[]) {
+  const id = `t${process.pid}-${++seq}`;
+  ids.push(id);
   const t = performance.now();
-  const r = spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env, timeout: 300_000 });
-  return { code: r.status, out: r.stdout + r.stderr, s: (performance.now() - t) / 1000 };
-};
-/** "pid command" of every listening TCP socket on this machine. */
-const listeners = () => {
-  const r: string[] = [];
-  let pid = "";
-  for (const l of spawnSync("sh", ["-c", "lsof -nP -iTCP -sTCP:LISTEN -F pc 2>/dev/null"], { encoding: "utf8" }).stdout.split("\n")) {
-    if (l[0] === "p") pid = l.slice(1);
-    else if (l[0] === "c") r.push(`${pid} ${l.slice(1)}`);
-  }
-  return [...new Set(r)].sort();
-};
+  const proc = spawn(process.execPath, [CLI, ...args], { env: { ...env, HA_MOCKUP_RUN_ID: id }, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "", live = true;
+  proc.stdout!.on("data", (d) => (out += d));
+  proc.stderr!.on("data", (d) => (out += d));
+  const exited = new Promise<number | null>((r) => proc.on("exit", (code) => { live = false; r(code); }));
+  void (async () => {
+    for (let i = 0; live; i++) {
+      const t = tree(proc.pid!);
+      for (const p of t) seen.set(p.pid, p.command);
+      if (i % 3 === 0) { const l = listening(t.map((p) => p.pid)); if (l) heard.push(l); }
+      await Bun.sleep(100);
+    }
+  })();
+  return { id, proc, done: async () => ({ code: await exited, out, s: (performance.now() - t) / 1000 }) };
+}
+const cli = (args: string[]) => start(args).done();
+/** `f` true now, or within `ms` (things that are exiting get a moment). */
+const soon = async (f: () => boolean, ms = 5000) => { for (const t = Date.now(); !f(); await Bun.sleep(100)) if (Date.now() - t > ms) return false; return true; };
 
 // names only (no docker needed)
 ok(JSON.stringify(parseJobs(["home", "home:today,compact"], ["x"])) === JSON.stringify([{ scenario: "home", variants: ["x"] }, { scenario: "home", variants: ["today", "compact"] }]), "scenario and scenario:variant,variant");
@@ -48,11 +70,12 @@ ok(!Object.hasOwn(checkBatch({ jobs: [{ scenario: "a" }], fixtures: "/etc" } as 
 const t0 = performance.now();
 buildImage();
 console.log(`     image ready in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
-const before = { example: snapshot(EX), runs: runs(), listeners: listeners() };
+const before = { example: snapshot(EX) };
 const out = mkdtempSync(join(tmpdir(), "ha-mockup-mock-"));
 try {
   // one command, three sheets, cells too
-  const a = cli(["mock", "basic", "details:large-values,no-history", "--cells", "--project", EX, "--out", out]);
+  const ra = start(["mock", "basic", "details:large-values,no-history", "--cells", "--project", EX, "--out", out]);
+  const a = await ra.done();
   console.log(`     3 renders (2 scenarios) in ${a.s.toFixed(1)} s, container start to teardown`);
   ok(a.code === 0, `exit 0${a.code ? ": " + a.out.slice(-400) : ""}`);
   const size = (f: string) => existsSync(join(out, f)) ? pngSize(readFileSync(join(out, f))) : undefined;
@@ -60,55 +83,52 @@ try {
   ok(size("details-large-values-no-history.png")?.width === 3280, "details-large-values-no-history.png: its own two variants × two themes");
   ok(["basic-today-light.png", "basic-today-dark.png", "details-no-history-dark.png"].every((f) => JSON.stringify(size(f)) === JSON.stringify({ width: 780, height: 1200 })), "--cells: one PNG per cell");
   ok(/verified: container ha-mockup-\S+-mock-[0-9a-f]{8} is gone/.test(a.out) && /verified: no network socket was open in the container/.test(a.out) && /verified: no Chromium left in the container/.test(a.out) && /verified: no headless Chrome of ha-mockup and no listening port left/.test(a.out), "the run verifies its own teardown: container gone, no socket, no Chromium, no listener");
-  ok(!mine(before.runs).length, "no container of the run is left");
+  ok(new RegExp(`verified: container ${a.out.match(/container (ha-mockup-\S+-mock-[0-9a-f]{8}) \(one-shot\)/)?.[1]} is gone`).test(a.out), "the container it checked is the one it started");
+  ok(!runs(ra.id).length, "no container of the run is left");
 
   // --all; a scenario that fails doesn't stop the others
-  const all = cli(["mock", "--all", "--project", EX, "--out", out, "--themes", "light"]);
+  const all = await cli(["mock", "--all", "--project", EX, "--out", out, "--themes", "light"]);
   ok(all.code === 0 && /^basic\s/m.test(all.out) && /^details\s/m.test(all.out), "--all renders every scenario");
-  const bad = cli(["mock", "nope", "basic", "--project", EX, "--out", out]);
+  const bad = await cli(["mock", "nope", "basic", "--project", EX, "--out", out]);
   ok(bad.code === 1 && /nope\s+FAILED: no scenario "nope"/.test(bad.out) && /^basic\s/m.test(bad.out) && /is gone/.test(bad.out), "an unknown scenario fails on its own (exit 1); the rest render; teardown still verified");
-  const name = cli(["mock", "../x", "--project", EX, "--out", out]);
+  const name = await cli(["mock", "../x", "--project", EX, "--out", out]);
   ok(name.code !== 0 && /not a valid scenario/.test(name.out) && !/container/.test(name.out), "a bad name is refused before anything starts");
-  const where = cli(["mock", "basic", "--project", EX, "--out", join(EX, "mock/scenarios")]);
+  const where = await cli(["mock", "basic", "--project", EX, "--out", join(EX, "mock/scenarios")]);
   ok(where.code !== 0 && /overlaps/.test(where.out), "an output folder that overlaps what a render loads is refused");
 
   // Ctrl-C (SIGINT/SIGTERM): the container is removed at once; a killed run (SIGKILL): the container stops by itself
   const many = ["basic", "details", "basic:large-values", "details:no-history", "basic:no-history", "details:large-values"];
   for (const sig of ["SIGTERM", "SIGKILL"] as const) {
-    const pre = runs();
-    const p = spawn(process.execPath, [CLI, "mock", ...many, "--project", EX, "--out", out], { env, stdio: "ignore" });
-    let started = false;
-    for (let i = 0; i < 100 && !started; i++) { await Bun.sleep(100); started = mine(pre).length > 0; }
+    const r = start(["mock", ...many, "--project", EX, "--out", out]);
+    const started = await soon(() => runs(r.id).length > 0, 10000);
     await Bun.sleep(800);
-    p.kill(sig);
-    await new Promise((r) => p.on("exit", r));
-    let gone = false;
+    r.proc.kill(sig);
+    await r.done();
     const tk = performance.now();
-    for (let i = 0; i < 60 && !gone; i++) { gone = !mine(pre).length; if (!gone) await Bun.sleep(250); }
-    ok(started && gone, `${sig} during a run: the container is gone (${((performance.now() - tk) / 1000).toFixed(1)} s after)`);
+    const gone = await soon(() => !runs(r.id).length, 15000);
+    ok(started && gone, `${sig} during a run: its container is gone (${((performance.now() - tk) / 1000).toFixed(1)} s after)`);
   }
 
   // `down` (the long-lived container's command) never touches a mock run in progress
-  const pre = runs();
-  const p = spawn(process.execPath, [CLI, "mock", "basic", "details", "--project", EX, "--out", out], { env, stdio: ["ignore", "pipe", "pipe"] });
-  let text = "";
-  p.stdout!.on("data", (d) => (text += d));
-  for (let i = 0; i < 100 && !mine(pre).length; i++) await Bun.sleep(100);
-  cli(["down"]);
-  const code = await new Promise((r) => p.on("exit", r));
-  ok(code === 0 && /is gone/.test(text), "`down` meanwhile leaves the run alone; it completes");
+  const r = start(["mock", "basic", "details", "--project", EX, "--out", out]);
+  await soon(() => runs(r.id).length > 0, 10000);
+  await cli(["down"]);
+  const d = await r.done();
+  ok(d.code === 0 && /is gone/.test(d.out), "`down` meanwhile leaves the run alone; it completes");
 
   if (local) {
-    const l = cli(["mock", "basic", "details:large-values", "--local", "--project", EX, "--out", out]);
+    const l = await cli(["mock", "basic", "details:large-values", "--local", "--project", EX, "--out", out]);
     ok(l.code === 0 && /^details\s/m.test(l.out) && /verified: no headless Chrome of ha-mockup and no listening port left/.test(l.out), `--local: this machine's Chrome, the same sheets, teardown verified (${l.s.toFixed(1)} s)`);
   }
 } finally {
   rmSync(out, { recursive: true, force: true });
 }
-ok(!mine(before.runs).length, "no mock container left");
-ok(!spawnSync("ps", ["-axo", "command"], { encoding: "utf8" }).stdout.split("\n").some((l) => /docker run .*ha-mockup\.mock|ha-mockup\.ts mock|chrom.*ha-mockup-\d+\/chrome-/.test(l)), "no host process of a run left (docker CLI, ha-mockup, Chrome)");
-const newListeners = listeners().filter((l) => !before.listeners.includes(l));
-ok(!newListeners.length, `no new listening port on this machine${newListeners.length ? ": " + newListeners.join(" ") : ""}`);
+ok(ids.every((id) => !runs(id).length), `no container of any of this test's ${ids.length} runs left`);
+// a killed run's docker CLI exits a moment after its container: give the trees a few seconds
+// (the same pid with the same command line: a pid reused by something else since doesn't count)
+const leftover = () => procs().filter((p) => seen.get(p.pid) === p.command).map((p) => p.pid);
+ok(await soon(() => !leftover().length), `no process of any run's tree left (${seen.size} seen${leftover().length ? "; alive: " + leftover().join(", ") : ""})`);
+ok(!heard.length, `no process of a run ever listened on a TCP port${heard.length ? ": " + heard[0].slice(0, 200) : ""}`);
 ok(snapshot(EX) === before.example, "nothing written into the project");
 console.log(failed ? `mock: ${failed} FAILED` : "mock: all passed");
 process.exit(failed ? 1 : 0);
