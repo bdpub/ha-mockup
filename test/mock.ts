@@ -16,7 +16,10 @@ const EX = join(ROOT, "example");
 const CLI = join(ROOT, "bin/ha-mockup.ts");
 const local = !process.argv.includes("--no-local");
 // a container name of the tests' own: `down` below must not touch anyone else's `up` container either
-const env = { ...process.env, HA_MOCKUP_ALLOWED_ROOTS: ROOT, HA_MOCKUP_CONTAINER: `ha-mockup-test-${process.pid}` } as Record<string, string>;
+// and a state folder of its own (for --local), so other sessions' local renders are neither counted nor touched
+const STATE_DIR = mkdtempSync(join(tmpdir(), "ha-mockup-test-"));
+process.on("exit", () => rmSync(STATE_DIR, { recursive: true, force: true }));
+const env = { ...process.env, HA_MOCKUP_ALLOWED_ROOTS: ROOT, HA_MOCKUP_CONTAINER: `ha-mockup-test-${process.pid}`, HA_MOCKUP_STATE_DIR: STATE_DIR } as Record<string, string>;
 let failed = 0;
 const ok = (cond: unknown, what: string) => { console.log(`${cond ? "ok  " : "FAIL"} ${what}`); if (!cond) failed++; };
 const refused = (f: () => unknown, re: RegExp) => { try { f(); return false; } catch (e) { return e instanceof MockupError && re.test(e.message); } };

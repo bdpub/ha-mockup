@@ -6,6 +6,19 @@ import { loadConfig } from "../src/config";
 import { MockupError, render, warmBrowser } from "../src/core";
 import { pngSize } from "../src/png";
 import { STATE, ps, verify } from "../src/procs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
+
+// a state folder of this run's own: other sessions' renders on this machine (same user, same default folder) are
+// neither counted nor touched
+if (!process.env.HA_MOCKUP_TEST_STATE) {
+  const d = mkdtempSync(join(tmpdir(), "ha-mockup-test-"));
+  mkdirSync(join(d, `ha-mockup-${userInfo().uid}`), { mode: 0o700 });
+  const r = spawnSync(process.execPath, [import.meta.path, ...process.argv.slice(2)], { stdio: "inherit", env: { ...process.env, HA_MOCKUP_STATE_DIR: d, HA_MOCKUP_TEST_STATE: "1" } });
+  rmSync(d, { recursive: true, force: true });
+  process.exit(r.status ?? 1);
+}
 
 const ROOT = join(import.meta.dir, "..");
 process.env.HA_MOCKUP_ALLOWED_ROOTS = ROOT;

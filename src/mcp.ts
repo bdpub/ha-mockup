@@ -147,7 +147,10 @@ export async function serve(projects: Project[]) {
     clearTimeout(t);
     process.exit(0);
   };
-  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(sig, () => void shutdown(sig));
+  // a signal while the graceful close is still going (a client that gives up waiting, e.g. the MCP SDK: stdin closed,
+  // then SIGTERM after 2 s, SIGKILL after 4 s): stop Chromium and remove its profile at once, synchronously, before a
+  // SIGKILL could leave the profile behind
+  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(sig, () => { if (closing) { browser.killNow(); process.exit(0); } void shutdown(sig); });
   process.on("exit", () => browser.killNow());
   serveStdio({ name: "ha-mockup", version: VERSION }, TOOLS, call, () => void shutdown("stdin closed"));
 }

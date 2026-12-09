@@ -168,8 +168,15 @@ console.log(`     waiting for the idle stop (${IDLE} s)…`);
 let gone = false;
 for (let i = 0; i < (IDLE + 60) * 2 && !gone; i++) { await Bun.sleep(500); gone = !docker(["ps", "-a", "--filter", "label=ha-mockup", "--filter", `name=^/${NAME}$`, "-q"]).out; }
 ok(gone, "after the idle time the container is gone");
-ok(!sh(["ps", "-axo", "command"]).stdout.split("\n").some((l) => /docker exec .*ha-mockup|chrom.*mockup\.invalid/.test(l)), "no host process of ha-mockup left");
-ok(!/chrom|bun/i.test(sh(["sh", "-c", "lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null"]).stdout), "no host listener from Chrome or Bun");
+// only this test's own: its container's docker execs, and processes below this one (other sessions' are not ours to judge)
+ok(!sh(["ps", "-axo", "command"]).stdout.split("\n").some((l) => l.includes(`docker exec`) && l.includes(NAME)), "no host process of ha-mockup left (docker exec into this test's container)");
+const kids = (() => {
+  const rows = sh(["ps", "-A", "-o", "pid=,ppid="]).stdout.split("\n").map((l) => l.trim().split(/\s+/).map(Number)).filter((r) => r[0]);
+  const out: number[] = [];
+  for (let q = [process.pid]; q.length;) { const p = q.pop()!; out.push(p); q.push(...rows.filter((r) => r[1] === p).map((r) => r[0])); }
+  return out;
+})();
+ok(!sh(["lsof", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", kids.join(",")]).stdout.trim(), "no listener from this test or anything it started");
 cleanWorktrees();
 console.log(failed ? `docker: ${failed} FAILED` : "docker: all passed");
 process.exit(failed ? 1 : 0);
